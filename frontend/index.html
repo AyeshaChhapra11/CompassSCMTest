@@ -50,7 +50,8 @@
   <!-- ============ workspace ============ -->
   <section class="workspace">
     <nav class="tabs">
-      <button class="tab active" data-tab="causes">Root causes <span class="count" id="count-causes"></span></button>
+      <button class="tab active" data-tab="overview">Overview</button>
+      <button class="tab" data-tab="causes">Root causes <span class="count" id="count-causes"></span></button>
       <button class="tab" data-tab="queue">Approval queue <span class="count amber" id="count-queue"></span></button>
       <button class="tab" data-tab="log">Action log</button>
       <button class="tab" data-tab="data">Data browser</button>
@@ -62,7 +63,47 @@
       </div>
     </nav>
 
-    <div class="pane active" id="pane-causes">
+    <div class="pane active" id="pane-overview">
+      <div class="empty" id="ov-empty">
+        No diagnosis on the board yet. Press <b>Run scan</b> — the overview fills in as
+        the agent works.
+      </div>
+      <div id="ov-body" class="hidden">
+        <div class="tiles" id="ov-tiles"></div>
+
+        <section class="panel needs-you" id="ov-needs">
+          <div class="panel-head">
+            <h2 class="panel-title">Needs you</h2>
+            <span class="panel-sub" id="ov-queue-sub"></span>
+          </div>
+          <div id="ov-pending"></div>
+        </section>
+
+        <div class="panels">
+          <section class="panel">
+            <div class="panel-head">
+              <h2 class="panel-title">Root causes · ranked by impact</h2>
+              <span class="panel-sub">click a row to open the card</span>
+            </div>
+            <div class="barlist" id="ov-ladder"></div>
+          </section>
+          <section class="panel">
+            <div class="panel-head"><h2 class="panel-title">Exception mix · MD06</h2></div>
+            <div class="barlist" id="ov-excmix"></div>
+          </section>
+          <section class="panel">
+            <div class="panel-head"><h2 class="panel-title">OEM exposure · ₹ at risk</h2></div>
+            <div class="barlist" id="ov-oem"></div>
+          </section>
+          <section class="panel">
+            <div class="panel-head"><h2 class="panel-title">Recent activity</h2></div>
+            <div id="ov-activity"></div>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <div class="pane" id="pane-causes">
       <div class="empty" id="causes-empty">
         No diagnosis yet. Press <b>Run scan</b> and watch the agent work the MRP list.
       </div>

@@ -4,7 +4,8 @@
 const $ = (sel) => document.querySelector(sel);
 const inr = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 });
 
-const state = { causes: {}, queue: [], config: null, scanning: false };
+const state = { causes: {}, queue: [], config: null, scanning: false,
+  dashboard: null, log: [] };
 
 /* ================= formatting ================= */
 
@@ -52,6 +53,8 @@ async function bootstrap() {
   state.queue = data.queue;
   renderQueue();
   renderLog(data.log);
+  state.dashboard = data.dashboard;
+  renderDashboard();
   initDataBrowser(data.materials);
   const anyAwait = data.queue.length > 0;
   setAndon(anyAwait ? "Awaiting approval" : "Idle");
@@ -118,12 +121,15 @@ function handleEvent(ev) {
     case "queue":
       state.queue = ev.queue;
       renderQueue();
+      refreshDashboard();
       break;
     case "kpi":
       renderKpis(ev.kpis);
+      refreshDashboard();
       break;
     case "done":
       refreshLog();
+      refreshDashboard();
       break;
     default:
   }
@@ -310,6 +316,7 @@ async function post(url, body, action) {
   if (data.queue) { state.queue = data.queue; renderQueue(); }
   if (data.kpis) renderKpis(data.kpis);
   if (data.log) renderLog(data.log);
+  refreshDashboard();
   return data;
 }
 
@@ -403,6 +410,8 @@ async function refreshLog() {
 }
 
 function renderLog(rows) {
+  state.log = rows || [];
+  renderActivity();
   const tb = $("#log-table tbody");
   tb.innerHTML = "";
   (rows || []).forEach((r) => {
@@ -493,6 +502,162 @@ $("#chat-form").addEventListener("submit", async (ev) => {
   if (data.config_changed) {
     const b = await (await fetch("/api/bootstrap")).json();
     $("#threshold").value = b.config.max_auto_value_inr;
+  }
+});
+
+/* ================= overview dashboard ================= */
+
+let dashPending = false;
+
+async function refreshDashboard() {
+  if (dashPending) return;              // coalesce bursts during a scan
+  dashPending = true;
+  setTimeout(async () => {
+    dashPending = false;
+    const r = await fetch("/api/dashboard");
+    if (r.ok) { state.dashboard = await r.json(); renderDashboard(); }
+  }, 250);
+}
+
+function renderDashboard() {
+  const d = state.dashboard;
+  const hasBoard = d && d.ladder && d.ladder.length;
+  $("#ov-empty").classList.toggle("hidden", !!hasBoard);
+  $("#ov-body").classList.toggle("hidden", !hasBoard);
+  if (!hasBoard) return;
+
+  const open = d.ladder.filter((l) => l.open);
+  const excTotal = d.exc_mix.reduce((s, e) => s + e.N, 0);
+
+  $("#ov-tiles").innerHTML = `
+    ${tile(fmtMoney(d.open_revenue), "revenue at risk", d.open_revenue > 0 ? "risk" : "ok",
+      `${open.length} open cause(s)`)}
+    ${tile(d.stoppage.HIGH, "line-down risk causes", d.stoppage.HIGH ? "risk" : "ok",
+      d.stoppage.MEDIUM ? `+${d.stoppage.MEDIUM} medium` : "next 7 days")}
+    ${tile(d.pending.length, "await your approval", d.pending.length ? "warn" : "ok",
+      d.pending.length ? fmtMoney(d.queue_value) + " total value" : "queue clear")}
+    ${tile(excTotal, "open exceptions", "", `${d.exc_mix.length} MD06 message types`)}
+    ${tile(d.verified, "actions verified", d.verified ? "ok" : "",
+      d.verify_failed ? `${d.verify_failed} check(s) failed` : "post-MRP re-run")}
+  `;
+
+  // -- needs-you spotlight --
+  const pw = $("#ov-pending");
+  $("#ov-queue-sub").textContent = d.pending.length
+    ? `${d.pending.length} action(s) · ${fmtMoney(d.queue_value)}` : "";
+  pw.innerHTML = d.pending.length ? "" :
+    `<div class="needs-clear">✓ Nothing waiting — the agent handles the rest within
+     its thresholds.</div>`;
+  d.pending.forEach((p) => {
+    const row = document.createElement("div");
+    row.className = "pending-row";
+    const cause = state.causes[p.cause_id];
+    row.innerHTML = `
+      <div class="pending-main">
+        <div class="pending-title">${escapeHtml(p.title)}</div>
+        <div class="pending-meta">${p.action_id} · ${escapeHtml(p.bapi)}
+          ${cause ? " · " + escapeHtml(cause.title) : ""}</div>
+      </div>
+      <span class="pending-value">${fmtMoney(p.value)}</span>
+      <span class="risk-chip" data-r="${p.risk}">${p.risk} risk</span>
+      <button class="btn btn-sm" data-goto-action="${p.action_id}">Review</button>
+      <button class="btn btn-approve btn-sm" data-approve="${p.action_id}">Approve</button>`;
+    pw.appendChild(row);
+  });
+
+  // -- root-cause risk ladder (labels carry identity; color = labeled risk state) --
+  const maxRev = Math.max(...d.ladder.map((l) => l.score), 1);
+  $("#ov-ladder").innerHTML = "";
+  d.ladder.forEach((l) => {
+    const b = document.createElement("button");
+    b.className = "bar-row";
+    b.dataset.gotoCause = l.cause_id;
+    b.title = `${l.cause_id} · impact score ${inr.format(Math.round(l.score))} — open card`;
+    b.innerHTML = `
+      <span class="bar-label">${escapeHtml(l.title)}
+        <span class="sub">${l.cause_id} · ${l.materials.slice(0, 3).join(" ")}${l.materials.length > 3 ? "…" : ""}</span>
+      </span>
+      <span class="bar-track"><span class="bar-fill ${l.open ? "" : "done"}"
+        data-r="${l.open ? l.stoppage : ""}"
+        style="width:${Math.max(2, (100 * l.score) / maxRev).toFixed(1)}%"></span></span>
+      <span class="bar-value">${l.revenue ? fmtMoney(l.revenue) : STATUS_LABEL[l.status] || "—"}
+        ${l.open ? `<span class="risk-word ${l.stoppage}">${l.stoppage}</span>` : " ✓"}</span>`;
+    $("#ov-ladder").appendChild(b);
+  });
+
+  // -- exception mix (single-hue magnitude) --
+  const maxN = Math.max(...d.exc_mix.map((e) => e.N), 1);
+  $("#ov-excmix").innerHTML = d.exc_mix.map((e) => `
+    <div class="bar-row" title="${escapeHtml(e.TEXT1 || "")}">
+      <span class="bar-label">Exc ${e.AUSNR}
+        <span class="sub">${escapeHtml(e.TEXT1 || "")}</span></span>
+      <span class="bar-track"><span class="bar-fill"
+        style="width:${Math.max(2, (100 * e.N) / maxN).toFixed(1)}%"></span></span>
+      <span class="bar-value">${e.N}</span>
+    </div>`).join("");
+
+  // -- OEM exposure (single-hue magnitude) --
+  const maxOem = Math.max(...d.oem.map((o) => o.value), 1);
+  $("#ov-oem").innerHTML = d.oem.length ? d.oem.map((o) => `
+    <div class="bar-row">
+      <span class="bar-label">${escapeHtml(o.customer)}</span>
+      <span class="bar-track"><span class="bar-fill"
+        style="width:${Math.max(2, (100 * o.value) / maxOem).toFixed(1)}%"></span></span>
+      <span class="bar-value">${fmtMoney(o.value)}</span>
+    </div>`).join("")
+    : `<div class="needs-clear">✓ No OEM schedule exposed right now.</div>`;
+
+  renderActivity();
+}
+
+function tile(num, lbl, cls, sub) {
+  return `<div class="tile"><span class="tile-num ${cls || ""}">${num}</span>
+    <span class="tile-lbl">${lbl}</span>
+    <span class="tile-sub">${sub || ""}</span></div>`;
+}
+
+function renderActivity() {
+  const el = $("#ov-activity");
+  if (!el) return;
+  el.innerHTML = (state.log || []).slice(0, 8).map((r) => `
+    <div class="activity-row">
+      <span class="mono-cell">${(r.TS || "").slice(11)}</span>
+      <span class="mono-cell">${escapeHtml(r.ACTOR)}</span>
+      <span>${escapeHtml(r.EVENT)}${r.ACTION_ID ? " · " + r.ACTION_ID : ""}
+        ${r.DETAIL ? " — " + escapeHtml(r.DETAIL) : ""}</span>
+    </div>`).join("") || `<div class="needs-clear">No activity yet.</div>`;
+}
+
+/* dashboard navigation: jump to a cause card / queue entry */
+
+function gotoTab(name) {
+  document.querySelector(`.tab[data-tab="${name}"]`).click();
+}
+
+function flashCard(el) {
+  if (!el) return;
+  el.scrollIntoView({ behavior: "smooth", block: "center" });
+  el.classList.remove("flash");
+  requestAnimationFrame(() => el.classList.add("flash"));
+}
+
+$("#pane-overview").addEventListener("click", (ev) => {
+  const causeBtn = ev.target.closest("[data-goto-cause]");
+  if (causeBtn) {
+    gotoTab("causes");
+    flashCard(document.getElementById(`card-${causeBtn.dataset.gotoCause}`));
+    return;
+  }
+  const reviewBtn = ev.target.closest("[data-goto-action]");
+  if (reviewBtn) {
+    gotoTab("queue");
+    flashCard(document.getElementById(`qcard-${reviewBtn.dataset.gotoAction}`));
+    return;
+  }
+  const approveBtn = ev.target.closest("[data-approve]");
+  if (approveBtn) {
+    const a = state.queue.find((x) => x.action_id === approveBtn.dataset.approve);
+    if (a) doApprove(a, null);
   }
 });
 

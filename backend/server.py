@@ -38,9 +38,62 @@ def bootstrap():
         kpis = _kpis(conn)
         return {"causes": agent.causes_state(conn), "queue": agent.queue_state(conn),
                 "log": agent.log_state(conn), "config": agent.get_config(conn),
-                "kpis": kpis, "materials": _materials(conn)}
+                "kpis": kpis, "materials": _materials(conn),
+                "dashboard": _dashboard(conn)}
     finally:
         conn.close()
+
+
+@app.get("/api/dashboard")
+def dashboard():
+    conn = conn_()
+    try:
+        return _dashboard(conn)
+    finally:
+        conn.close()
+
+
+def _dashboard(conn) -> dict:
+    """Aggregates for the overview: risk ladder, exception mix, OEM exposure,
+    pending spotlight, verification tallies."""
+    exc_mix = db.rows(conn, """
+        SELECT t.AUSNR, MAX(a.TEXT1) AS TEXT1, COUNT(*) AS N
+        FROM MDTB t LEFT JOIN T458A a ON a.AUSNR = t.AUSNR
+        WHERE t.AUSNR != '' GROUP BY t.AUSNR ORDER BY N DESC""")
+    ladder, oem, stoppage = [], {}, {"HIGH": 0, "MEDIUM": 0, "LOW": 0}
+    open_rev = 0.0
+    for c in db.rows(conn, "SELECT * FROM ZCAUSE ORDER BY IMPACT_SCORE DESC"):
+        is_open = c["STATUS"] not in ("verified", "rejected")
+        ladder.append({
+            "cause_id": c["CAUSE_ID"], "title": c["TITLE"], "ctype": c["CAUSE_TYPE"],
+            "revenue": c["REVENUE_AT_RISK"] or 0, "score": c["IMPACT_SCORE"] or 0,
+            "stoppage": c["STOPPAGE_RISK"] or "LOW", "status": c["STATUS"],
+            "days_late": c["DAYS_LATE"] or 0, "open": is_open,
+            "materials": json.loads(c["MATERIALS"] or "[]")})
+        if is_open:
+            stoppage[c["STOPPAGE_RISK"] or "LOW"] = \
+                stoppage.get(c["STOPPAGE_RISK"] or "LOW", 0) + 1
+            open_rev += c["REVENUE_AT_RISK"] or 0
+            for s in json.loads(c["PEGGING"] or "{}").get("sales", []):
+                if s.get("customer"):
+                    oem[s["customer"]] = oem.get(s["customer"], 0) + (s.get("value") or 0)
+    pending = [{"action_id": a["ACTION_ID"], "cause_id": a["CAUSE_ID"],
+                "title": a["TITLE"], "type": a["ACTION_TYPE"], "bapi": a["BAPI"],
+                "value": a["VALUE_INR"] or 0, "risk": a["RISK"]}
+               for a in db.rows(conn, """SELECT * FROM ZACTION
+                   WHERE STATUS='pending_approval' ORDER BY VALUE_INR DESC""")]
+    verified = db.one(conn, "SELECT COUNT(*) AS N FROM ZACTION "
+                            "WHERE VERIFIED='VERIFIED'")["N"]
+    failed = db.one(conn, "SELECT COUNT(*) AS N FROM ZACTION "
+                          "WHERE VERIFIED='FAILED'")["N"]
+    return {"exc_mix": exc_mix, "ladder": ladder,
+            "oem": sorted(({"customer": k, "value": round(v, 2)}
+                           for k, v in oem.items()),
+                          key=lambda x: -x["value"]),
+            "stoppage": stoppage, "open_revenue": round(open_rev, 2),
+            "pending": pending,
+            "queue_value": round(sum(p["value"] for p in pending), 2),
+            "verified": verified, "verify_failed": failed}
 
 
 def _kpis(conn) -> dict:
