@@ -16,6 +16,7 @@ from datetime import date, datetime, timedelta
 from . import db, mrp_engine
 
 PLANT = "1000"
+PLANT_NAME = {"1000": "Pune", "1100": "Chakan"}
 
 ACTION_META = {
     "expedite_po":          ("BAPI_PO_CHANGE", "medium"),
@@ -373,88 +374,101 @@ def _enrich(conn, results: dict, c: dict, today: date) -> dict:
 
 def _title(conn, c: dict) -> str:
     mats = sorted(set(c["materials"]))
+    first = maktx(conn, mats[0])
     if c["ctype"] == "late_vendor_po":
-        return (f"Vendor {c['lifnr']} ({vendor_name(conn, c['lifnr'])}) deliveries "
-                f"slipping on {len(mats)} material(s)")
+        n_po = len({e["DELNR"] for e in c["exceptions"]})
+        return (f"{vendor_name(conn, c['lifnr'])} is running late on {n_po} "
+                f"purchase order(s)")
     if c["ctype"] == "leadtime_mismatch":
-        return (f"Planned delivery times contradict receipt history "
-                f"({len(mats)} material(s))")
+        return (f"Supplier lead times are set too low for {len(mats)} materials - "
+                f"orders keep going out late")
     if c["ctype"] == "stock_elsewhere":
-        return f"Shortage of {mats[0]} at {PLANT} while stock sits elsewhere"
+        m = mats[0]
+        f = c["facts"][m]
+        return (f"{first} is short in {PLANT_NAME.get(PLANT, PLANT)} while "
+                f"{PLANT_NAME.get(f['other_plant'], f['other_plant'])} holds stock")
     if c["ctype"] == "overdue_planned_order":
-        return f"Overdue planned order for {mats[0]} never converted"
+        return f"A supply plan for {first} was never sent to purchasing"
     if c["ctype"] == "stale_safety_stock":
-        return f"Stale safety stock on {mats[0]} causing phantom shortages"
+        return f"Safety stock for {first} is set far too high"
     if c["ctype"] == "overdue_po":
-        return f"Overdue purchase order on {mats[0]}"
-    return f"Exceptions on {', '.join(mats)} - monitoring"
+        return f"A purchase order for {first} is overdue"
+    return f"Minor alerts on {', '.join(mats)} - keeping watch"
 
 
 def _reasoning(conn, c: dict, today: date) -> str:
-    """Streamed, data-grounded explanation for the card."""
+    """Streamed explanation for the card - plain language first, SAP refs in
+    parentheses so a buyer can read it and a key user can verify it."""
     lines = []
     t = c["ctype"]
     if t == "late_vendor_po":
-        lines.append(f"Grouped {len(c['exceptions'])} reschedule-in exception(s) "
-                     f"across {sorted(set(c['materials']))} - all supplied by "
-                     f"{c['lifnr']} {vendor_name(conn, c['lifnr'])}.")
+        vn = vendor_name(conn, c["lifnr"])
+        lines.append(f"I found {len(c['exceptions'])} late-supply alerts and they all "
+                     f"trace back to one supplier: {vn} (vendor {c['lifnr']}).")
         for e in c["exceptions"]:
             if e["AUSNR"] == "10":
-                lines.append(f"PO {e['DELNR']} for {e['MATNR']} arrives "
-                             f"{db.pretty(e['DAT00'])} but pegged requirements need it by "
-                             f"{db.pretty(e['DAT01'])} "
-                             f"({(db.from_dats(e['DAT00']) - db.from_dats(e['DAT01'])).days} days late).")
+                days = (db.from_dats(e["DAT00"]) - db.from_dats(e["DAT01"])).days
+                lines.append(f"{maktx(conn, e['MATNR'])}: the order (PO {e['DELNR']}) "
+                             f"is due {db.pretty(e['DAT00'])}, but production needs it "
+                             f"by {db.pretty(e['DAT01'])} - {days} days too late.")
     elif t == "leadtime_mismatch":
         for m in sorted(set(c["materials"])):
             f = c["facts"][m]
-            lines.append(f"{m}: MARC.PLIFZ says {f['marc'].get('PLIFZ'):.0f} days, but the "
-                         f"last {f['ekbe']['n']} goods receipts in EKBE took a median "
-                         f"{f['ekbe']['median']:.0f} days. MRP keeps ordering too late; "
-                         f"the open PO is already past due.")
-        lines.append("This is a master-data root cause: expediting alone will recur "
-                     "next cycle unless PLIFZ is corrected.")
+            lines.append(f"{maktx(conn, m)} ({m}): the system assumes delivery in "
+                         f"{f['marc'].get('PLIFZ'):.0f} days (PLIFZ), but the last "
+                         f"{f['ekbe']['n']} deliveries actually took about "
+                         f"{f['ekbe']['median']:.0f} days (receipt history, EKBE). "
+                         f"Orders keep going out too late - today's open order is "
+                         f"already overdue.")
+        lines.append("Rushing this one order won't stop it happening again next "
+                     "month: the lead-time setting itself needs to change.")
     elif t == "stock_elsewhere":
         m = c["materials"][0]
         f = c["facts"][m]
-        lines.append(f"{m} is short at plant {PLANT}, but plant {f['other_plant']} holds "
-                     f"{f['other_qty']:.0f} unrestricted.")
+        lines.append(f"{maktx(conn, m)} ({m}) is running out in "
+                     f"{PLANT_NAME.get(PLANT, PLANT)}, but the "
+                     f"{PLANT_NAME.get(f['other_plant'], f['other_plant'])} warehouse "
+                     f"holds {f['other_qty']:.0f} units ready to use.")
         if f.get("blocked"):
-            lines.append(f"Additionally {f['blocked']:.0f} units sit in blocked stock "
-                         f"(MARD.SPEME) at {PLANT} - a quality hold that was never released.")
-        lines.append("The vendor PO arrives too late to protect production; a stock "
-                     "transport order from the sister plant closes the gap sooner.")
+            lines.append(f"There are also {f['blocked']:.0f} units sitting in blocked "
+                         f"stock here (a quality hold that was never released).")
+        lines.append("The supplier's next delivery lands too late to protect "
+                     "production - moving stock between our own plants is faster.")
     elif t == "overdue_planned_order":
         m = c["materials"][0]
         for e in c["exceptions"]:
-            lines.append(f"Planned order {e['DELNR']} for {m} has start date "
-                         f"{db.pretty(e['DAT00'])} in the past - it was never converted "
-                         f"to a purchase requisition, so procurement has not seen it.")
-        lines.append("Requirement dates are still ahead; converting now keeps the "
-                     "supply on time.")
+            lines.append(f"The system planned a replenishment for {maktx(conn, m)} "
+                         f"({m}) that should have started on {db.pretty(e['DAT00'])} - "
+                         f"but it was never handed to purchasing, so no one has "
+                         f"ordered it (planned order {e['DELNR']}).")
+        lines.append("The material isn't needed for a while yet, so converting the "
+                     "plan into a purchase requisition now keeps everything on time.")
     elif t == "stale_safety_stock":
         m = c["materials"][0]
         f = c["facts"][m]
         w = f["res"]["weekly_demand"]
-        lines.append(f"{m} carries safety stock EISBE = {f['marc'].get('EISBE'):.0f} "
-                     f"against ~{w:.0f}/week of demand ({f['marc'].get('EISBE')/max(w,1):.1f} weeks). "
-                     f"Projected stock never drops physically negative, yet "
-                     f"{sum(1 for e in c['exceptions'] if e['AUSNR']=='96')} elements flag "
-                     f"exception 96 - shortages exist only against the inflated target.")
-        lines.append("MRP has also generated surplus supply chasing that target "
-                     "(exception 20). Right-sizing the parameter clears the noise and "
-                     "frees working capital.")
+        weeks = f["marc"].get("EISBE") / max(w, 1)
+        lines.append(f"The safety-stock target for {maktx(conn, m)} ({m}) is set to "
+                     f"{f['marc'].get('EISBE'):.0f} units - about {weeks:.1f} weeks of "
+                     f"use. Real stock never actually runs out; the "
+                     f"{sum(1 for e in c['exceptions'] if e['AUSNR'] == '96')} shortage "
+                     f"alerts only exist because the target is inflated.")
+        lines.append("The system has also ordered surplus supply chasing that target. "
+                     "Right-sizing the setting clears the false alarms and frees up "
+                     "cash tied in stock.")
     else:
-        lines.append(f"{len(c['exceptions'])} exception(s) on {sorted(set(c['materials']))}; "
-                     "no clear root-cause pattern - keeping under observation.")
+        lines.append(f"{len(c['exceptions'])} minor alert(s) on "
+                     f"{sorted(set(c['materials']))} - no clear pattern yet, so I'm "
+                     "keeping watch rather than acting.")
     if c.get("hops"):
-        lines.append("Pegging: " + c["hops"][0] +
+        lines.append("Traced through the plan: " + c["hops"][0] +
                      (f" (+{len(c['hops'])-1} more chains)" if len(c["hops"]) > 1 else ""))
     if c.get("revenue"):
-        lines.append(f"Revenue at risk: Rs {c['revenue']:,.0f} across "
-                     f"{len(c.get('sales', []))} OEM schedule line group(s); "
-                     f"line-stoppage risk {c['stoppage']}.")
+        lines.append(f"If nothing changes, Rs {c['revenue']:,.0f} of customer orders "
+                     f"are at risk across {len(c.get('sales', []))} order group(s); "
+                     f"line-stoppage risk is {c['stoppage']}.")
     if c.get("working_capital"):
-        lines.append(f"Working capital locked by the stale parameter: "
+        lines.append(f"Cash tied up by the inflated target: "
                      f"~Rs {c['working_capital']:,.0f}.")
     return "\n".join(lines)
 
@@ -486,10 +500,10 @@ def build_action(conn, results: dict, c: dict, today: date) -> dict | None:
                     value += ((line["MENGE"] or 0) - (line["WEMNG"] or 0)) * \
                         _po_price(conn, line["EBELN"], line["EBELP"])
             claimed.append({"matnr": e["MATNR"], "ausnr": e["AUSNR"], "delnr": e["DELNR"]})
-        title = "Expedite late purchase order(s) to the pegged requirement dates"
-        tradeoffs = ("+ Protects OEM schedules without touching master data. "
-                     "- Expedite/freight surcharge likely; leans on vendor goodwill; "
-                     "date is only as good as the vendor's confirmation.")
+        title = "Pull the late deliveries forward to the dates production needs"
+        tradeoffs = ("+ Protects customer schedules without changing any settings. "
+                     "- Likely an expedite/freight surcharge; leans on supplier "
+                     "goodwill, and the new date still needs their confirmation.")
 
     elif t == "leadtime_mismatch":
         for m in sorted(set(c["materials"])):
@@ -513,10 +527,11 @@ def build_action(conn, results: dict, c: dict, today: date) -> dict | None:
                         value += ((line["MENGE"] or 0) - (line["WEMNG"] or 0)) * \
                             _po_price(conn, line["EBELN"], line["EBELP"])
                 claimed.append({"matnr": m, "ausnr": "07", "delnr": e["DELNR"]})
-        title = "Correct PLIFZ to EKBE-actual lead time and chase overdue POs"
-        tradeoffs = ("+ Fixes the recurring root cause, not just this cycle. "
-                     "- Longer PLIFZ raises pipeline inventory; vendor-confirmed dates "
-                     "still needed for the overdue POs.")
+        title = "Set delivery lead times to what suppliers actually take, and chase the overdue orders"
+        tradeoffs = ("+ Fixes the root cause so this stops recurring every month. "
+                     "- Longer lead times mean ordering earlier and holding a bit "
+                     "more pipeline stock; the overdue orders still need "
+                     "supplier-confirmed dates.")
 
     elif t == "stock_elsewhere":
         m = c["materials"][0]
@@ -534,12 +549,14 @@ def build_action(conn, results: dict, c: dict, today: date) -> dict | None:
         value = qty * price_of(conn, m)
         for e in c["exceptions"]:
             claimed.append({"matnr": m, "ausnr": e["AUSNR"], "delnr": e["DELNR"]})
-        title = (f"Create STO: {qty:.0f} x {m} from plant {f['other_plant']} "
+        title = (f"Move {qty:.0f} units of {maktx(conn, m)} from "
+                 f"{PLANT_NAME.get(f['other_plant'], f['other_plant'])} "
                  f"(3-day transit)")
-        tradeoffs = ("+ Fastest recovery - stock exists in the network; no vendor "
-                     "dependency. - Depletes the sister plant's buffer and adds freight; "
-                     f"blocked stock ({f.get('blocked', 0):.0f} u) would need a quality "
-                     "release instead, which is slower.")
+        tradeoffs = ("+ Fastest recovery - the stock already exists in our network, "
+                     "no supplier involved. - Thins the other plant's buffer and adds "
+                     f"freight; releasing the {f.get('blocked', 0):.0f} blocked units "
+                     "here would be cheaper but needs a quality sign-off, which is "
+                     "slower.")
 
     elif t == "overdue_planned_order":
         m = c["materials"][0]
@@ -555,10 +572,10 @@ def build_action(conn, results: dict, c: dict, today: date) -> dict | None:
                         "lfdat": lfdat, "flief": plaf["FLIEF"]})
             value += (plaf["GSMNG"] or 0) * price_of(conn, m)
             claimed.append({"matnr": m, "ausnr": e["AUSNR"], "delnr": e["DELNR"]})
-        title = f"Convert overdue planned order to purchase requisition ({m})"
-        tradeoffs = ("+ Low risk - hands the demand to purchasing while dates still "
-                     "hold. - Commits spend earlier; quantity is locked once the PR "
-                     "becomes a PO.")
+        title = f"Send the overdue supply plan to purchasing ({maktx(conn, m)})"
+        tradeoffs = ("+ Low risk - hands the need to purchasing while the dates "
+                     "still hold. - Commits spend a little earlier; the quantity is "
+                     "locked once the requisition becomes an order.")
 
     elif t == "stale_safety_stock":
         m = c["materials"][0]
@@ -579,11 +596,12 @@ def build_action(conn, results: dict, c: dict, today: date) -> dict | None:
                 ops.append({"bapi": "BAPI_PLANNEDORDER_DELETE", "op": "delete_plaf",
                             "plnum": rec["delnr"]})
             value += rec["qty"] * price_of(conn, m)
-        title = (f"Right-size safety stock on {m} "
-                 f"({f['marc'].get('EISBE'):.0f} -> {new_eisbe}) and cancel surplus supply")
-        tradeoffs = ("+ Clears phantom exceptions and frees working capital. "
-                     "- Thinner buffer against real demand spikes; revisit after the "
-                     "next S&OP cycle.")
+        title = (f"Right-size the safety stock for {maktx(conn, m)} "
+                 f"({f['marc'].get('EISBE'):.0f} -> {new_eisbe}) and cancel the "
+                 f"surplus supply")
+        tradeoffs = ("+ Clears the false alarms and frees up cash tied in stock. "
+                     "- A thinner buffer against genuine demand spikes; worth "
+                     "revisiting at the next planning cycle.")
     else:
         return None
 
@@ -834,14 +852,14 @@ def scan(conn: sqlite3.Connection, today: date | None = None):
     cfg = get_config(conn)
 
     yield {"type": "status", "status": "Monitoring"}
-    yield {"type": "narration", "text": "Reading MRP lists (MDKP/MDTB) and running "
-                                        "net-requirements planning across the plant..."}
+    yield {"type": "narration", "text": "Checking supply and demand for every material "
+                                        "in the plant (MRP run)..."}
     results = mrp_engine.run_mrp(conn, today=today)
     excs = mrp_engine.all_exceptions(results)
     n_mat = len({e["MATNR"] for e in excs})
     yield {"type": "narration",
-           "text": f"Scan complete: {len(excs)} exception(s) on {n_mat} material(s) "
-                   f"out of {len(results)} planned."}
+           "text": f"Found {len(excs)} alert(s) on {n_mat} of {len(results)} "
+                   f"materials. Digging into what's behind them..."}
     yield {"type": "status", "status": "Diagnosing"}
 
     # wipe previous open state; keep executed/rejected history
@@ -852,9 +870,9 @@ def scan(conn: sqlite3.Connection, today: date | None = None):
     causes = diagnose(conn, results, today)
     actionable = [c for c in causes if c["ctype"] != "review"]
     yield {"type": "narration",
-           "text": f"Traced pegging chains (STPO -> RESB -> VBEP): grouped "
-                   f"{len(excs)} exceptions into {len(causes)} root cause(s), "
-                   f"{len(actionable)} actionable."}
+           "text": f"Traced every alert back to its source - the {len(excs)} alerts "
+                   f"boil down to {len(causes)} root cause(s), {len(actionable)} of "
+                   f"which I can fix."}
 
     queue_n = auto_n = 0
     for i, c in enumerate(causes, start=1):
@@ -908,17 +926,16 @@ def scan(conn: sqlite3.Connection, today: date | None = None):
             auto_n += 1
             yield {"type": "status", "status": "Executing"}
             yield {"type": "narration",
-                   "text": f"{cause_id}: low-risk ({risk}), Rs {action['value']:,.0f} "
-                           f"<= threshold Rs {cfg['max_auto_value_inr']:,.0f} - "
-                           f"auto-executing {bapi}."}
+                   "text": f"{cause_id}: {risk} risk and Rs {action['value']:,.0f} is "
+                           f"under your Rs {cfg['max_auto_value_inr']:,.0f} limit - "
+                           f"fixing it now."}
             conn.execute("UPDATE ZCAUSE SET STATUS='executing' WHERE CAUSE_ID=?",
                          (cause_id,))
             conn.commit()
             v = execute_action(conn, action_id, "agent")
             yield {"type": "narration",
-                   "text": f"{cause_id}: verification "
-                           f"{'PASSED - exception cleared' if v['verified'] else 'FAILED'} "
-                           f"({v['note']})."}
+                   "text": f"{cause_id}: re-checked the plan - "
+                           f"{'the alert is gone. Fixed and verified.' if v['verified'] else 'the alert is still there: ' + v['note']}"}
         else:
             queue_n += 1
             conn.execute("UPDATE ZACTION SET STATUS='pending_approval', UPDATED_AT=? "
@@ -933,8 +950,8 @@ def scan(conn: sqlite3.Connection, today: date | None = None):
 
     yield {"type": "status", "status": "Awaiting approval" if queue_n else "Monitoring"}
     yield {"type": "narration",
-           "text": f"Cycle done: {len(causes)} root cause(s) - {auto_n} auto-executed "
-                   f"and verified, {queue_n} need you in the approval queue."}
+           "text": f"Done: {len(causes)} root cause(s) - {auto_n} fixed and verified "
+                   f"automatically, {queue_n} waiting for your say-so."}
     yield {"type": "done", "summary": {"exceptions": len(excs), "causes": len(causes),
                                        "auto": auto_n, "queued": queue_n}}
 

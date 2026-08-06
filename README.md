@@ -29,7 +29,7 @@ Open http://127.0.0.1:8730, press **Run scan**, and watch the agent narrate:
 | Engine | `backend/mrp_engine.py` | net-requirements run, FIFO pegging, MD06 exceptions (05/06/07/10/15/20/40/96), writes MDKP/MDTB |
 | Agent | `backend/agent.py` | diagnosis heuristics, cause grouping, pegging trace to revenue, impact ranking, simulated BAPIs, verify, undo |
 | API | `backend/server.py` | FastAPI REST + SSE stream, serves the UI |
-| UI | `frontend/` | vanilla JS chat + workspace, andon status lamp, streaming reasoning, MD04 drill-down, data browser |
+| UI | `frontend/` | vanilla JS chat + workspace in the Compass design language (light canvas, Satoshi, #E85A30 accent); buyer-friendly wording everywhere with SAP codes as secondary detail; live status pill, streaming reasoning, stock-projection (MD04) drill-down, raw-SAP data browser |
 
 ## Seeded root causes
 

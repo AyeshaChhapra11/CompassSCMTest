@@ -271,8 +271,9 @@ def chat(body: ChatBody):
     conn = conn_()
     try:
         cfg = agent.get_config(conn)
-        if text in ("scan", "rescan", "run", "run scan"):
-            return {"reply": "Starting a scan...", "trigger_scan": True}
+        if text in ("scan", "rescan", "run", "run scan", "check", "check now"):
+            return {"reply": "On it - checking the whole supply plan now...",
+                    "trigger_scan": True}
         if text.startswith("threshold"):
             try:
                 val = float(text.split()[-1].replace(",", ""))
@@ -282,8 +283,9 @@ def chat(body: ChatBody):
                          "('max_auto_value_inr', ?)", (str(val),))
             conn.commit()
             agent.log(conn, "Planner", "config", detail=f"max_auto_value_inr={val}")
-            return {"reply": f"Auto-execution threshold set to Rs {val:,.0f}. "
-                             f"Takes effect next scan.", "config_changed": True}
+            return {"reply": f"Done - I'll fix things worth up to Rs {val:,.0f} "
+                             f"without asking, starting from the next check.",
+                    "config_changed": True}
         if text.startswith("explain"):
             cid = text.split()[-1].upper()
             c = agent.public_cause(conn, cid)
@@ -292,13 +294,16 @@ def chat(body: ChatBody):
             return {"reply": f"{c['title']}\n\n{c['reasoning']}"}
         if text in ("status", "state"):
             k = _kpis(conn)
-            return {"reply": f"{k['exceptions']} open exceptions on {k['materials']} "
-                             f"materials, Rs {k['revenue_at_risk']:,.0f} at risk, "
-                             f"{k['pending']} actions awaiting approval, "
-                             f"{k['auto_executed']} auto-executed."}
-        return {"reply": "I can do: 'scan' - run a diagnosis cycle | 'status' | "
-                         "'explain RC01' | 'threshold 75000' - set the auto-execute "
-                         f"limit (currently Rs {cfg['max_auto_value_inr']:,.0f})."}
+            return {"reply": f"Right now: {k['exceptions']} open alerts on "
+                             f"{k['materials']} materials, Rs "
+                             f"{k['revenue_at_risk']:,.0f} of orders at risk, "
+                             f"{k['pending']} fixes waiting for you, "
+                             f"{k['auto_executed']} fixed automatically."}
+        return {"reply": "Here's what I understand: 'scan' - check the plan | "
+                         "'status' - where things stand | 'explain RC01' - the full "
+                         "story behind an issue | 'threshold 75000' - how much I can "
+                         f"fix without asking (currently Rs "
+                         f"{cfg['max_auto_value_inr']:,.0f})."}
     finally:
         conn.close()
 
