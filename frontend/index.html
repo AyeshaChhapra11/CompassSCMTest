@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Compass · MRP Control Tower</title>
+<link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark">◮</span>
+    <div>
+      <div class="brand-name">COMPASS</div>
+      <div class="brand-sub">MRP CONTROL TOWER · PLANT 1000 PUNE</div>
+    </div>
+  </div>
+
+  <div class="andon" id="andon" data-state="idle">
+    <span class="andon-lamp"></span>
+    <span class="andon-text" id="andon-text">Idle</span>
+  </div>
+
+  <div class="kpis" id="kpis">
+    <div class="kpi"><span class="kpi-num" id="kpi-exceptions">–</span><span class="kpi-lbl">exceptions</span></div>
+    <div class="kpi"><span class="kpi-num" id="kpi-materials">–</span><span class="kpi-lbl">materials hit</span></div>
+    <div class="kpi"><span class="kpi-num" id="kpi-revenue">–</span><span class="kpi-lbl">₹ at risk</span></div>
+    <div class="kpi"><span class="kpi-num" id="kpi-pending">–</span><span class="kpi-lbl">need approval</span></div>
+    <div class="kpi"><span class="kpi-num" id="kpi-auto">–</span><span class="kpi-lbl">auto-executed</span></div>
+  </div>
+</header>
+
+<main class="layout">
+
+  <!-- ============ agent log strip ============ -->
+  <section class="agentlog">
+    <div class="agentlog-head">
+      <span>AGENT LOG</span>
+      <button class="btn btn-scan" id="btn-scan">Run scan</button>
+    </div>
+    <div class="agentlog-feed" id="feed" aria-live="polite"></div>
+    <form class="agentlog-input" id="chat-form">
+      <input id="chat-input" type="text" autocomplete="off"
+             placeholder="scan · status · explain RC01 · threshold 75000">
+      <button class="btn" type="submit">Send</button>
+    </form>
+  </section>
+
+  <!-- ============ workspace ============ -->
+  <section class="workspace">
+    <nav class="tabs">
+      <button class="tab active" data-tab="causes">Root causes <span class="count" id="count-causes"></span></button>
+      <button class="tab" data-tab="queue">Approval queue <span class="count amber" id="count-queue"></span></button>
+      <button class="tab" data-tab="log">Action log</button>
+      <button class="tab" data-tab="data">Data browser</button>
+      <div class="tabs-right">
+        <label class="threshold-lbl">Auto-execute ≤ ₹
+          <input id="threshold" type="number" min="0" step="1000">
+        </label>
+        <button class="btn btn-ghost" id="btn-reset" title="Regenerate the synthetic dataset">Reset data</button>
+      </div>
+    </nav>
+
+    <div class="pane active" id="pane-causes">
+      <div class="empty" id="causes-empty">
+        No diagnosis yet. Press <b>Run scan</b> and watch the agent work the MRP list.
+      </div>
+      <div class="cards" id="cards"></div>
+    </div>
+
+    <div class="pane" id="pane-queue">
+      <div class="empty" id="queue-empty">Queue is clear — nothing needs you.</div>
+      <div class="cards" id="queue-cards"></div>
+    </div>
+
+    <div class="pane" id="pane-log">
+      <table class="grid" id="log-table">
+        <thead><tr><th>Time</th><th>Actor</th><th>Event</th><th>Action</th><th>Detail</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+
+    <div class="pane" id="pane-data">
+      <div class="data-toolbar">
+        <select id="table-select"></select>
+        <span class="hint">SAP-structured synthetic tables · first 200 rows</span>
+      </div>
+      <div class="grid-wrap"><table class="grid mono" id="data-table"></table></div>
+    </div>
+  </section>
+</main>
+
+<!-- ============ MD04 modal ============ -->
+<dialog id="md04-modal" class="modal">
+  <div class="modal-head">
+    <div>
+      <div class="modal-title" id="md04-title">MD04</div>
+      <div class="modal-sub" id="md04-sub"></div>
+    </div>
+    <button class="btn btn-ghost" data-close>Close</button>
+  </div>
+  <div class="grid-wrap">
+    <table class="grid mono" id="md04-table">
+      <thead><tr><th>Date</th><th>MRP element</th><th>Element data</th><th>Resched.</th>
+        <th>Exc.</th><th class="r">Qty</th><th class="r">Available</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+</dialog>
+
+<!-- ============ edit-before-approve modal ============ -->
+<dialog id="edit-modal" class="modal">
+  <div class="modal-head">
+    <div>
+      <div class="modal-title">Edit before approval</div>
+      <div class="modal-sub" id="edit-sub"></div>
+    </div>
+    <button class="btn btn-ghost" data-close>Cancel</button>
+  </div>
+  <div id="edit-ops"></div>
+  <div class="modal-foot">
+    <button class="btn btn-approve" id="edit-save">Approve with edits</button>
+  </div>
+</dialog>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
