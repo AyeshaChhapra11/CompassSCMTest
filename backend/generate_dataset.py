@@ -1,4 +1,10 @@
-"""Deterministic synthetic SAP MRP/PP dataset with seeded root causes.
+"""Deterministic synthetic SAP MRP/PP dataset for a vehicle OEM.
+
+Sahyadri Motors (fictional, Mahindra-like): the Chakan plant (1000) assembles
+SUVs, pickups, LCVs, tractors and EVs from in-house aggregates (engines,
+gearboxes, axles, battery packs) plus Tier-1 bought-in components; Nashik
+(1100) is the sister plant / parts depot. Customers are dealer groups and
+fleet buyers on weekly dispatch schedules.
 
 Scenario tags on purchased materials:
   normal        JIT PO schedule lines, no exceptions
@@ -6,8 +12,12 @@ Scenario tags on purchased materials:
   leadtime      PLIFZ says 7 days, EKBE receipt history says ~24 -> overdue PO, exc 07
   stale_safety  legacy EISBE ~5x weekly demand -> phantom shortages, exc 96
   overstock     inflated EISBE drove a surplus PO nobody needs -> exc 20 (+96)
-  sto           shortage at 1000 while 1100 holds stock (and SPEME blocked) -> exc 10, line-down risk
-  overdue_plaf  planned order start date slipped into the past -> exc 05/06, convertible to PR
+  sto           shortage at 1000 while 1100 holds stock -> exc 10, line-down risk
+  overdue_plaf  planned order start date slipped into the past -> exc 05/06
+  quality_hold  shortage while a blocked GR lot sits at the plant -> releasable
+  moq           gap below the supplier minimum order quantity (BSTMI/BSTRF)
+  dual_source   two vendors in history: recent one unreliable, alternate punctual
+  demand_drop   surplus PO bought for a since-cancelled customer order -> exc 20
 
 Run:  python -m backend.generate_dataset  [db_path]
 """
@@ -25,91 +35,134 @@ from .sap_schema import create_all
 SEED = 42
 
 CUSTOMERS = [
-    ("C001", "Ashva Motors Ltd", "Pune"),
-    ("C002", "Bharat AutoWorks", "Chennai"),
-    ("C003", "Meridian EV Pvt Ltd", "Bengaluru"),
+    ("C001", "Deccan Motors Dealer Group", "Pune"),
+    ("C002", "Coromandel Auto Distributors", "Chennai"),
+    ("C003", "GreenWheel Fleet Mobility", "Bengaluru"),
+    ("C004", "Malwa Vehicles & Tractors", "Indore"),
+    ("C005", "Kaveri Agri Equipment", "Hosur"),
 ]
 VENDORS = [
-    ("V001", "Deccan Wires & Cables", "Hyderabad"),
-    ("V002", "Sunrise Connectors", "Coimbatore"),
-    ("V003", "Kripa Polymers", "Rajkot"),
-    ("V004", "Orion Electronics", "Noida"),
-    ("V005", "Shakti Metal Works", "Ludhiana"),
+    ("V001", "Deccan Castings & Forge", "Kolhapur"),
+    ("V002", "Sunrise Powertrain Systems", "Coimbatore"),
+    ("V003", "Asha Auto Trim & Glass", "Rajkot"),
+    ("V004", "Orion Mobility Electronics", "Noida"),
+    ("V005", "Shakti Forge & Fasteners", "Ludhiana"),
+    ("V006", "Falcon Radials", "Gurugram"),
+    ("V007", "Vega Tyre & Rubber Co", "Aurangabad"),
 ]
 
 # matnr: (description, kunnr, weekly qty, net price INR, MTO?)
 FGS = {
-    "FG-HARN-A1": ("Main Wiring Harness - Ashva T1x", "C001", 200, 4200, False),
-    "FG-HARN-B2": ("Cabin Harness - Bharat LCV", "C002", 180, 3100, False),
-    "FG-ECU-M1":  ("Engine ECU Assembly - Meridian EV", "C003", 60, 8900, True),
-    "FG-BCM-A2":  ("Body Control Module - Ashva SUV", "C001", 170, 5600, False),
-    "FG-SENS-B1": ("Sensor Cluster - Bharat HCV", "C002", 160, 2700, False),
-    "FG-INST-M2": ("Instrument Panel Harness - Meridian", "C003", 150, 3800, False),
-    "FG-CONN-A3": ("Connector Box Assembly - Ashva", "C001", 220, 1900, False),
-    "FG-LAMP-B3": ("Lamp Wiring Assembly - Bharat", "C002", 140, 1450, False),
+    "VH-SUV-TRX":  ("Trekker TRX 4x4 SUV", "C001", 200, 1150000, False),
+    "VH-PIK-D12":  ("Dakar Pickup 1.2T", "C002", 180, 890000, False),
+    "VH-EV-VOLTZ": ("Volt-Z Electric SUV", "C003", 60, 1850000, True),
+    "VH-LCV-C7":   ("CityLoad 7 LCV", "C004", 170, 780000, False),
+    "VH-TRC-A57":  ("AgriRaj 575 DI Tractor", "C005", 160, 640000, False),
+    "VH-SUV-TRXL": ("Trekker TRX-L 7-seat SUV", "C001", 150, 1320000, False),
+    "VH-TRC-A42":  ("AgriRaj 425 Tractor", "C005", 220, 520000, False),
+    "VH-PIK-D9":   ("Dakar Pickup 0.9T", "C002", 140, 810000, False),
+    "VH-EV-ZIPP":  ("Zipp-E City EV", "C003", 90, 950000, True),
+    "VH-SUV-RGE":  ("Ridge 4x2 Urban SUV", "C001", 120, 1240000, False),
+    "VH-EV-VOLTX": ("Volt-X Long Range EV", "C003", 110, 1980000, False),
+    "VH-LCV-C4":   ("CityLoad 4 LCV", "C004", 100, 690000, False),
 }
 
 # matnr: (description, in-house production days)
 HALBS = {
-    "SA-LOOM-01": ("Wire Loom, Front", 4), "SA-LOOM-02": ("Wire Loom, Rear", 4),
-    "SA-LOOM-03": ("Cabin Loom", 4), "SA-PCB-01": ("Controller PCB Assembly", 3),
-    "SA-CONN-01": ("Connector Subassembly 12P", 2), "SA-RELAY-01": ("Relay Module", 3),
-    "SA-SENS-01": ("Sensor Harness", 3), "SA-SHELL-01": ("Moulded Shell", 2),
-    "SA-LAMP-01": ("Lamp Cluster Subassembly", 3), "SA-DASH-01": ("Dash Loom", 4),
-    "SA-PWR-01": ("Power Distribution Assembly", 3), "SA-ECU-CORE": ("ECU Core Module", 3),
+    "AG-ENG-D20":   ("2.0L Diesel Engine Assembly", 4),
+    "AG-ENG-D15":   ("1.5L Diesel Engine Assembly", 4),
+    "AG-TRANS-MT5": ("5-Speed Manual Gearbox", 4),
+    "AG-COCKPIT":   ("Cockpit / IP Module", 3),
+    "AG-AXLE-FR":   ("Front Axle & Suspension", 2),
+    "AG-BRAKE-SYS": ("Brake System Kit", 3),
+    "AG-SUSP-RR":   ("Rear Suspension Kit", 3),
+    "AG-BODY-SHL":  ("Body-in-White Shell", 2),
+    "AG-LIGHT-KIT": ("Lighting & Signal Kit", 3),
+    "AG-CHASSIS-L": ("Ladder Chassis Frame", 4),
+    "AG-ELEC-PWR":  ("Vehicle Electrical Kit", 3),
+    "AG-PTRAIN-EV": ("EV Powertrain Module", 3),
+    "AG-BATT-PK35": ("35 kWh Battery Pack", 3),
+    "AG-MOTOR-EV":  ("EV Traction Motor Assembly", 3),
 }
 
 # matnr: (description, vendor, price INR, PLIFZ days, unit, scenario)
 ROHS = {
-    "RM-WIRE-15":   ("Auto Cable 1.5mm FLRY", "V001", 18, 7, "M", "leadtime"),
-    "RM-WIRE-25":   ("Auto Cable 2.5mm FLRY", "V001", 26, 7, "M", "leadtime"),
-    "RM-CONN-12P":  ("Connector 12-pin", "V002", 22, 10, "ST", "normal"),
-    "RM-CONN-24P":  ("Connector 24-pin Sealed", "V002", 48, 21, "ST", "sto"),
-    "RM-TERM-BR":   ("Brass Terminal 2.8mm", "V005", 1.2, 9, "ST", "stale_safety"),
-    "RM-FUSE-10A":  ("Blade Fuse 10A", "V004", 3.5, 8, "ST", "overstock"),
-    "RM-RELAY-12V": ("Relay 12V 30A", "V004", 85, 12, "ST", "normal"),
-    "RM-PCB-4L":    ("PCB 4-layer Blank", "V004", 220, 14, "ST", "normal"),
-    "RM-MCU-32B":   ("MCU 32-bit Automotive", "V004", 310, 14, "ST", "normal"),
-    "RM-RESIN-PA66":("PA66 Resin Granules", "V003", 210, 10, "KG", "late_po"),
-    "RM-TAPE-PVC":  ("PVC Harness Tape", "V003", 95, 10, "ST", "late_po"),
-    "RM-GROMMET":   ("Rubber Grommet 22mm", "V003", 4.5, 10, "ST", "late_po"),
-    "RM-CLIP-NYL":  ("Nylon Cable Clip", "V003", 1.8, 8, "ST", "overdue_plaf"),
-    "RM-SLEEVE-6":  ("Braided Sleeve 6mm", "V003", 25, 8, "M", "overdue_plaf"),
-    "RM-LED-W":     ("LED White 1W", "V004", 12, 12, "ST", "normal"),
-    "RM-SENS-TEMP": ("Temperature Sensor Element", "V004", 190, 7, "ST", "leadtime"),
-    "RM-CRIMP-T2":  ("Crimp Terminal T2", "V005", 0.9, 9, "ST", "normal"),
-    "RM-BRKT-STL":  ("Steel Bracket Pressed", "V005", 35, 7, "ST", "leadtime"),
-    "RM-SCR-M4":    ("Screw M4x12 Zn", "V005", 0.6, 7, "ST", "normal"),
-    "RM-LABEL-PET": ("PET Label Roll", "V001", 150, 10, "ST", "normal"),
+    "RM-CAST-BLK":  ("Engine Block Casting", "V001", 8200, 7, "ST", "leadtime"),
+    "RM-CAST-HEAD": ("Cylinder Head Casting", "V001", 5400, 7, "ST", "leadtime"),
+    "RM-FORG-CRANK":("Crankshaft Forging", "V005", 6100, 7, "ST", "leadtime"),
+    "RM-SENS-O2":   ("O2 / Lambda Sensor", "V004", 1450, 7, "ST", "leadtime"),
+    "RM-PISTON-D":  ("Piston & Ring Kit", "V001", 2100, 10, "ST", "normal"),
+    "RM-ECU-ENG":   ("Engine Management ECU", "V002", 9800, 21, "ST", "sto"),
+    "RM-FASTNR-M10":("Chassis Fastener Kit M10", "V005", 260, 9, "ST", "stale_safety"),
+    "RM-FILTER-OIL":("Oil Filter Element", "V002", 340, 8, "ST", "overstock"),
+    "RM-DASH-MOLD": ("Dashboard Moulding Set", "V003", 3900, 10, "ST", "late_po"),
+    "RM-TRIM-DOOR": ("Door Trim Panel Set", "V003", 2600, 10, "ST", "late_po"),
+    "RM-BUMPER-FR": ("Bumper Fascia Set", "V003", 3100, 10, "ST", "late_po"),
+    "RM-CLAMP-HOSE":("Coolant Hose Clamp Set", "V003", 18, 8, "ST", "overdue_plaf"),
+    "RM-BELT-DRV":  ("Accessory Drive Belt", "V003", 55, 8, "ST", "overdue_plaf"),
+    "RM-SEAT-FAB":  ("Seat Set, Fabric 5-seat", "V007", 11800, 12, "ST", "quality_hold"),
+    "RM-CELL-LFP":  ("LFP Cell Module Set 35kWh", "V004", 46000, 21, "ST", "moq"),
+    "RM-TYRE-R16":  ("Radial Tyre 215/75 R16", "V007", 5200, 9, "ST", "dual_source"),
+    "RM-CNG-KIT":   ("CNG Retrofit Kit", "V002", 21500, 14, "ST", "demand_drop"),
+    "RM-BOLT-M8":   ("Std Bolt Kit M8", "V005", 95, 7, "ST", "normal"),
+    "RM-ALTNR-12V": ("Alternator 12V 90A", "V004", 4300, 12, "ST", "normal"),
+    "RM-INFO-DISP": ("Infotainment Display 9in", "V004", 7600, 14, "ST", "normal"),
+    "RM-ECU-BODY":  ("Body Control ECU", "V004", 3900, 14, "ST", "normal"),
+    "RM-LAMP-LED":  ("LED Headlamp Unit", "V004", 2900, 12, "ST", "normal"),
+    "RM-BRG-WHL":   ("Wheel Hub Bearing", "V005", 1350, 9, "ST", "normal"),
+    "RM-BADGE-CHR": ("Chrome Badge & Decal Set", "V003", 450, 10, "ST", "normal"),
+    "RM-CHRGR-OBC": ("On-board Charger 7.2kW", "V004", 18500, 14, "ST", "normal"),
+    "RM-INV-DCDC":  ("DC-DC Converter 3kW", "V004", 9200, 14, "ST", "normal"),
+    "RM-COOL-EVPK": ("Battery Coolant Loop Kit", "V004", 2400, 10, "ST", "normal"),
+    "RM-WSHIELD":   ("Windshield, Laminated", "V003", 2800, 9, "ST", "normal"),
 }
 
 BOMS: dict[str, list[tuple[str, float]]] = {
-    "FG-HARN-A1": [("SA-LOOM-01", 1), ("SA-LOOM-02", 1), ("SA-CONN-01", 2),
-                   ("RM-TAPE-PVC", 0.5), ("RM-GROMMET", 6)],
-    "FG-HARN-B2": [("SA-LOOM-02", 1), ("SA-LOOM-03", 1), ("RM-CONN-24P", 2),
-                   ("RM-TAPE-PVC", 0.4), ("RM-CLIP-NYL", 12)],
-    "FG-ECU-M1":  [("SA-ECU-CORE", 1), ("SA-PCB-01", 1), ("RM-CONN-24P", 1),
-                   ("RM-SCR-M4", 8)],
-    "FG-BCM-A2":  [("SA-PCB-01", 1), ("SA-RELAY-01", 1), ("SA-PWR-01", 1),
-                   ("RM-SCR-M4", 6)],
-    "FG-SENS-B1": [("SA-SENS-01", 1), ("RM-SENS-TEMP", 3), ("RM-CONN-12P", 2)],
-    "FG-INST-M2": [("SA-DASH-01", 1), ("SA-LOOM-01", 1), ("RM-CONN-12P", 3),
-                   ("RM-SLEEVE-6", 1.2)],
-    "FG-CONN-A3": [("SA-CONN-01", 4), ("SA-SHELL-01", 1), ("RM-LABEL-PET", 0.1)],
-    "FG-LAMP-B3": [("SA-LAMP-01", 1), ("SA-RELAY-01", 1), ("RM-LED-W", 6),
-                   ("RM-CLIP-NYL", 8)],
-    "SA-LOOM-01": [("RM-WIRE-15", 12), ("RM-TERM-BR", 24), ("RM-TAPE-PVC", 0.3)],
-    "SA-LOOM-02": [("RM-WIRE-25", 8), ("RM-TERM-BR", 16), ("RM-SLEEVE-6", 0.8)],
-    "SA-LOOM-03": [("RM-WIRE-15", 10), ("RM-TERM-BR", 20), ("RM-CLIP-NYL", 6)],
-    "SA-PCB-01":  [("RM-PCB-4L", 1), ("RM-MCU-32B", 1), ("RM-RESIN-PA66", 0.05)],
-    "SA-CONN-01": [("RM-CONN-12P", 1), ("RM-RESIN-PA66", 0.02), ("RM-CRIMP-T2", 12)],
-    "SA-RELAY-01":[("RM-RELAY-12V", 2), ("RM-CONN-12P", 1)],
-    "SA-SENS-01": [("RM-SENS-TEMP", 2), ("RM-WIRE-15", 3), ("RM-TERM-BR", 6)],
-    "SA-SHELL-01":[("RM-RESIN-PA66", 0.15)],
-    "SA-LAMP-01": [("RM-LED-W", 4), ("RM-WIRE-15", 2)],
-    "SA-DASH-01": [("RM-WIRE-25", 6), ("RM-TERM-BR", 12), ("RM-GROMMET", 4)],
-    "SA-PWR-01":  [("RM-FUSE-10A", 8), ("RM-RELAY-12V", 1), ("RM-BRKT-STL", 1)],
-    "SA-ECU-CORE":[("RM-MCU-32B", 1), ("RM-PCB-4L", 1), ("RM-BRKT-STL", 1)],
+    # ---- vehicles <- aggregates + direct-fit components ----
+    "VH-SUV-TRX":  [("AG-ENG-D20", 1), ("AG-TRANS-MT5", 1), ("AG-BODY-SHL", 1),
+                    ("RM-TYRE-R16", 5), ("RM-SEAT-FAB", 1)],
+    "VH-SUV-TRXL": [("AG-ENG-D20", 1), ("AG-TRANS-MT5", 1), ("AG-SUSP-RR", 1),
+                    ("RM-TYRE-R16", 5), ("RM-SEAT-FAB", 1.4)],
+    "VH-SUV-RGE":  [("AG-ENG-D15", 1), ("AG-BODY-SHL", 1), ("AG-AXLE-FR", 1),
+                    ("RM-TYRE-R16", 5), ("RM-SEAT-FAB", 1)],
+    "VH-PIK-D12":  [("AG-ENG-D15", 1), ("AG-CHASSIS-L", 1), ("RM-TYRE-R16", 5),
+                    ("RM-TRIM-DOOR", 1), ("RM-WSHIELD", 1)],
+    "VH-PIK-D9":   [("AG-ENG-D15", 1), ("AG-CHASSIS-L", 1), ("AG-LIGHT-KIT", 1),
+                    ("RM-TYRE-R16", 5)],
+    "VH-LCV-C7":   [("AG-ENG-D20", 1), ("AG-CHASSIS-L", 1), ("AG-BRAKE-SYS", 1),
+                    ("RM-TYRE-R16", 7), ("RM-CNG-KIT", 0.3)],
+    "VH-LCV-C4":   [("AG-ENG-D15", 1), ("AG-CHASSIS-L", 1), ("AG-BRAKE-SYS", 1),
+                    ("RM-TYRE-R16", 5), ("RM-CNG-KIT", 0.4)],
+    "VH-TRC-A57":  [("AG-ENG-D20", 1), ("AG-AXLE-FR", 1), ("AG-BRAKE-SYS", 1),
+                    ("RM-TYRE-R16", 4), ("RM-SEAT-FAB", 0.5)],
+    "VH-TRC-A42":  [("AG-ENG-D15", 1), ("AG-AXLE-FR", 1), ("AG-ELEC-PWR", 1),
+                    ("RM-BRG-WHL", 4)],
+    "VH-EV-VOLTZ": [("AG-PTRAIN-EV", 1), ("AG-BATT-PK35", 1), ("AG-COCKPIT", 1),
+                    ("RM-BOLT-M8", 40)],
+    "VH-EV-VOLTX": [("AG-PTRAIN-EV", 1), ("AG-BATT-PK35", 1.5), ("AG-COCKPIT", 1),
+                    ("RM-TYRE-R16", 5), ("RM-CHRGR-OBC", 1)],
+    "VH-EV-ZIPP":  [("AG-MOTOR-EV", 1), ("AG-BATT-PK35", 0.6), ("AG-LIGHT-KIT", 1),
+                    ("RM-CHRGR-OBC", 1)],
+    # ---- aggregates <- bought-in components ----
+    "AG-ENG-D20":   [("RM-CAST-BLK", 1), ("RM-CAST-HEAD", 1), ("RM-FORG-CRANK", 1),
+                     ("RM-PISTON-D", 4), ("RM-ECU-ENG", 1), ("RM-FILTER-OIL", 1)],
+    "AG-ENG-D15":   [("RM-CAST-BLK", 1), ("RM-CAST-HEAD", 1), ("RM-FORG-CRANK", 1),
+                     ("RM-PISTON-D", 3), ("RM-ECU-ENG", 1), ("RM-FILTER-OIL", 1)],
+    "AG-TRANS-MT5": [("RM-CAST-BLK", 0.6), ("RM-BRG-WHL", 4), ("RM-BOLT-M8", 20)],
+    "AG-COCKPIT":   [("RM-DASH-MOLD", 1), ("RM-INFO-DISP", 1), ("RM-ECU-BODY", 1),
+                     ("RM-BADGE-CHR", 1)],
+    "AG-AXLE-FR":   [("RM-BRG-WHL", 2), ("RM-FASTNR-M10", 1), ("RM-BOLT-M8", 12)],
+    "AG-BRAKE-SYS": [("RM-FASTNR-M10", 1), ("RM-BOLT-M8", 16)],
+    "AG-SUSP-RR":   [("RM-FASTNR-M10", 1), ("RM-BRG-WHL", 2), ("RM-CLAMP-HOSE", 2)],
+    "AG-BODY-SHL":  [("RM-BUMPER-FR", 1), ("RM-WSHIELD", 1), ("RM-TRIM-DOOR", 1),
+                     ("RM-BADGE-CHR", 1)],
+    "AG-LIGHT-KIT": [("RM-LAMP-LED", 2), ("RM-BADGE-CHR", 1), ("RM-BOLT-M8", 8)],
+    "AG-CHASSIS-L": [("RM-FASTNR-M10", 2), ("RM-BOLT-M8", 20)],
+    "AG-ELEC-PWR":  [("RM-ALTNR-12V", 1), ("RM-ECU-BODY", 1), ("RM-SENS-O2", 1),
+                     ("RM-BELT-DRV", 1)],
+    "AG-PTRAIN-EV": [("RM-INV-DCDC", 1), ("RM-ECU-BODY", 1), ("RM-COOL-EVPK", 1)],
+    "AG-BATT-PK35": [("RM-CELL-LFP", 1), ("RM-COOL-EVPK", 1), ("RM-BOLT-M8", 24)],
+    "AG-MOTOR-EV":  [("RM-INV-DCDC", 1), ("RM-BRG-WHL", 2), ("RM-BOLT-M8", 12)],
 }
 
 PLANT = "1000"
@@ -214,10 +267,15 @@ def main(db_path: str | None = None, today: date | None = None) -> None:
             kind = "FE" if off <= 21 else "PA"
             halb_orders[matnr].append({"kind": kind, "start": off - dzeit,
                                        "finish": off - 1, "qty": events[off]})
-    # seeded surplus planned order on SA-RELAY-01 (chasing a stale safety stock)
-    halb_orders["SA-RELAY-01"].append({"kind": "PA", "start": 38, "finish": 42,
-                                       "qty": 4 * halb_weekly["SA-RELAY-01"],
-                                       "surplus": True})
+    # seeded surplus planned order on AG-BRAKE-SYS (chasing a stale safety stock)
+    halb_orders["AG-BRAKE-SYS"].append({"kind": "PA", "start": 38, "finish": 42,
+                                        "qty": 4 * halb_weekly["AG-BRAKE-SYS"],
+                                        "surplus": True})
+    # rush D20 engine lot already on the line (low opening engine stock) — its
+    # reservations create the near-term ECU demand that makes the Chakan ECU
+    # shortage line-critical
+    halb_orders["AG-ENG-D20"].insert(0, {"kind": "FE", "start": 0, "finish": 4,
+                                         "qty": round(1.4 * halb_weekly["AG-ENG-D20"])})
 
     # ROH events from HALB order component draws
     for matnr, orders in halb_orders.items():
@@ -240,9 +298,10 @@ def main(db_path: str | None = None, today: date | None = None) -> None:
     for matnr, (desc, dzeit) in HALBS.items():
         mara(matnr, "HALB", desc, "ST")
         w = halb_weekly[matnr]
-        eisbe = round(6 * w) if matnr == "SA-RELAY-01" else 0
+        eisbe = round(6 * w) if matnr == "AG-BRAKE-SYS" else 0
         marc(matnr, PLANT, BESKZ="E", DZEIT=dzeit, DISPO="002", EISBE=eisbe)
-        stock = round(4 * w) if matnr == "SA-RELAY-01" else round(2.4 * w)
+        stock = {"AG-BRAKE-SYS": round(4 * w),
+                 "AG-ENG-D20": round(0.9 * w)}.get(matnr, round(2.4 * w))
         mard(matnr, PLANT, stock)
         mbew(matnr, PLANT, round(sum(
             (ROHS[c][2] if c in ROHS else 100) * q for c, q in BOMS[matnr]) * 1.25, 2),
@@ -253,19 +312,28 @@ def main(db_path: str | None = None, today: date | None = None) -> None:
         mara(matnr, "ROH", desc, meins)
         w = roh_weekly[matnr]
         eisbe = {"stale_safety": round(5 * w), "overstock": round(12 * w),
-                 "normal": round(0.3 * w)}.get(scen, 0)
+                 "normal": round(0.3 * w), "moq": round(0.4 * w),
+                 "dual_source": round(0.3 * w)}.get(scen, 0)
         stock = {"late_po": 2.6, "leadtime": 2.4, "stale_safety": 2.6,
                  "overstock": 3.0, "sto": 0.4, "overdue_plaf": 3.4,
-                 "normal": 3.2}[scen] * w
+                 "quality_hold": 0.6, "moq": 2.2, "dual_source": 2.2,
+                 "demand_drop": 3.0, "normal": 3.2}[scen] * w
         stock = round(stock)
         roh_stock[matnr] = stock
         marc(matnr, PLANT, BESKZ="F", PLIFZ=plifz, DISPO="M01", EISBE=eisbe,
-             KZKRI="X" if matnr in ("RM-CONN-24P", "RM-MCU-32B") else "")
+             BSTMI=500 if scen == "moq" else 0,
+             BSTRF=100 if scen == "moq" else 1,
+             KZKRI="X" if matnr in ("RM-ECU-ENG", "RM-ECU-BODY",
+                                    "RM-SEAT-FAB", "RM-CELL-LFP") else "")
         if scen == "sto":
             mard(matnr, PLANT, stock, speme=1200)
             marc(matnr, PLANT2, BESKZ="F", PLIFZ=plifz, DISMM="ND", DISPO="M01")
-            mard(matnr, PLANT2, round(4 * w))
-            mbew(matnr, PLANT2, price, round(4 * w))
+            mard(matnr, PLANT2, round(6 * w))
+            mbew(matnr, PLANT2, price, round(6 * w))
+        elif scen == "quality_hold":
+            # a GR lot failed incoming inspection and sits in blocked stock —
+            # large enough to bridge the gap until the late PO lands
+            mard(matnr, PLANT, stock, speme=round(4.6 * w))
         else:
             mard(matnr, PLANT, stock)
         mbew(matnr, PLANT, price, stock)
@@ -295,7 +363,7 @@ def main(db_path: str | None = None, today: date | None = None) -> None:
                                  "VKORG": "1000", "VTWEG": "10", "SPART": "10",
                                  "KUNNR": kunnr, "NETWR": netwr, "WAERK": "INR",
                                  "VDATU": d(delivery_offsets[0]),
-                                 "BSTNK": f"OEM-PO-{vbeln[-4:]}", "AUDAT": d(-20),
+                                 "BSTNK": f"DLR-2026-{vbeln[-4:]}", "AUDAT": d(-20),
                                  "ERNAM": "EDI"})
         db.insert(conn, "VBAP", {"VBELN": vbeln, "POSNR": "000010", "MATNR": matnr,
                                  "WERKS": PLANT, "KWMENG": kwmeng, "VRKME": "ST",
@@ -309,6 +377,28 @@ def main(db_path: str | None = None, today: date | None = None) -> None:
                                      "MBDAT": d(off - 2), "ETTYP": "CP",
                                      "LIFSP": "", "WADAT": d(off - 1)})
         fg_sales[matnr] = {"vbeln": vbeln, "posnr": "000010"}
+
+    # a cancelled fleet order (rejection reason 52) — the surplus CNG-kit PO in
+    # the demand_drop scenario was bought for this order before it was pulled
+    vbeln = ids.next("vbeln", 10)
+    c_qty = FGS["VH-LCV-C4"][2] * 3
+    c_netpr = FGS["VH-LCV-C4"][3]
+    db.insert(conn, "VBAK", {"VBELN": vbeln, "ERDAT": d(-16), "AUART": "OR",
+                             "VKORG": "1000", "VTWEG": "10", "SPART": "10",
+                             "KUNNR": "C004", "NETWR": round(c_qty * c_netpr, 2),
+                             "WAERK": "INR", "VDATU": d(34),
+                             "BSTNK": f"MLW-CNG-{vbeln[-4:]}", "AUDAT": d(-16),
+                             "ERNAM": "EDI"})
+    db.insert(conn, "VBAP", {"VBELN": vbeln, "POSNR": "000010",
+                             "MATNR": "VH-LCV-C4", "WERKS": PLANT,
+                             "KWMENG": c_qty, "VRKME": "ST",
+                             "NETWR": round(c_qty * c_netpr, 2), "WAERK": "INR",
+                             "NETPR": c_netpr, "PSTYV": "TAN", "LGORT": LGORT,
+                             "ABGRU": "52", "ARKTX": FGS["VH-LCV-C4"][0]})
+    db.insert(conn, "VBEP", {"VBELN": vbeln, "POSNR": "000010", "ETENR": "0001",
+                             "EDATU": d(34), "WMENG": c_qty, "BMENG": 0,
+                             "MBDAT": d(32), "ETTYP": "CP", "LIFSP": "",
+                             "WADAT": d(33)})
 
     # ---------------- production & planned orders with RESB ----------------
     def make_order(matnr, o, kdauf="", kdpos=""):
@@ -438,6 +528,33 @@ def main(db_path: str | None = None, today: date | None = None) -> None:
             qty = math.ceil(total - roh_stock[matnr] + 0.5 * w)
             ebeln = make_po(matnr, [(30, qty)], bedat_off=30 - plifz)
             seeded[matnr] = {"scen": scen, "ebeln": ebeln, "need_off": depl}
+        elif scen == "quality_hold":
+            # replenishment PO lands far too late; the blocked lot could cover
+            qty = math.ceil(total - roh_stock[matnr] + 0.5 * w)
+            ebeln = make_po(matnr, [(32, qty)], bedat_off=32 - plifz)
+            seeded[matnr] = {"scen": scen, "ebeln": ebeln, "need_off": depl,
+                             "blocked": round(4.6 * w)}
+        elif scen == "moq":
+            # supply covers most of the horizon; the small remaining gap is
+            # below the supplier's minimum order quantity (BSTMI/BSTRF)
+            qty = math.ceil(0.85 * (total - roh_stock[matnr]))
+            ebeln = make_po(matnr, [(max(3, (depl or 10) - 1), qty)],
+                            bedat_off=max(3, (depl or 10) - 1) - plifz)
+            seeded[matnr] = {"scen": scen, "ebeln": ebeln}
+        elif scen == "dual_source":
+            # same shape: mid-horizon gap the planner must fill — sourcing
+            # history shows the primary vendor is unreliable, the alternate not
+            qty = math.ceil(0.5 * (total - roh_stock[matnr]))
+            ebeln = make_po(matnr, [(max(3, (depl or 10) - 1), qty)],
+                            bedat_off=max(3, (depl or 10) - 1) - plifz)
+            seeded[matnr] = {"scen": scen, "ebeln": ebeln,
+                             "primary": lifnr, "alternate": "V006"}
+        elif scen == "demand_drop":
+            # normal JIT plan, plus a PO bought for an order the OEM cancelled
+            lines = jit_lines(matnr, min_keep=0.5 * w, lot=round(w))
+            make_po(matnr, lines, bedat_off=lines[0][0] - plifz if lines else 0)
+            ebeln = make_po(matnr, [(34, math.ceil(3 * w))], bedat_off=20)
+            seeded[matnr] = {"scen": scen, "surplus_ebeln": ebeln}
         elif scen == "overdue_plaf":
             qty = math.ceil(total - roh_stock[matnr] + 0.5 * w)
             plnum = ids.next("plnum", 10)
@@ -451,20 +568,31 @@ def main(db_path: str | None = None, today: date | None = None) -> None:
             seeded[matnr] = {"scen": scen, "plnum": plnum, "qty": qty}
 
     # ---------------- closed PO history + EKBE receipts ----------------
+    # roughly monthly receipts over the past ~4.5 months; the dual_source
+    # material alternates between an unreliable primary and a punctual alternate
     for matnr, (desc, lifnr, price, plifz, meins, scen) in ROHS.items():
         w = roh_weekly[matnr]
-        for j, bedat_off in enumerate((-80, -52, -27)):
-            actual_lt = rng.randint(22, 26) if scen == "leadtime" \
-                else plifz + rng.randint(-2, 2)
+        for j, bedat_off in enumerate((-134, -107, -80, -52, -27)):
+            hist_lifnr = lifnr
+            if scen == "leadtime":
+                actual_lt = rng.randint(22, 26)
+            elif scen == "dual_source":
+                if j % 2 == 0:      # primary (V007): chronically late
+                    actual_lt = plifz + rng.randint(8, 12)
+                else:               # alternate (V006): on time
+                    hist_lifnr = "V006"
+                    actual_lt = plifz + rng.randint(-1, 1)
+            else:
+                actual_lt = plifz + rng.randint(-2, 2)
             qty = round(2.5 * w) or 10
             ebeln = ids.next("ebeln_hist", 10)
             budat_off = bedat_off + actual_lt
             db.insert(conn, "EKKO", {"EBELN": ebeln, "BUKRS": "1000", "BSTYP": "F",
-                                     "BSART": "NB", "LIFNR": lifnr, "RESWK": "",
+                                     "BSART": "NB", "LIFNR": hist_lifnr, "RESWK": "",
                                      "EKORG": "1000", "EKGRP": "001", "WAERS": "INR",
                                      "BEDAT": d(bedat_off), "AEDAT": d(bedat_off),
-                                     "ERNAM": "MRP", "ZTERM": "N030", "STATU": "",
-                                     "FRGKE": "R"})
+                                     "ERNAM": "MRP", "ZTERM": "N030" if j % 2 else "N045",
+                                     "STATU": "", "FRGKE": "R"})
             db.insert(conn, "EKPO", {"EBELN": ebeln, "EBELP": "00010",
                                      "MATNR": matnr, "WERKS": PLANT, "LGORT": LGORT,
                                      "MENGE": qty, "MEINS": meins, "NETPR": price,

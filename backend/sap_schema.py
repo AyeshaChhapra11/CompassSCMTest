@@ -257,6 +257,23 @@ TABLES: dict[str, str] = {
         VERIFY_NOTE TEXT,
         ACTOR TEXT, CREATED_AT TEXT, EXECUTED_AT TEXT, UPDATED_AT TEXT
     )""",
+    "ZSPLAN": """CREATE TABLE ZSPLAN (
+        REC_ID TEXT PRIMARY KEY,
+        RTYPE TEXT,                   -- buy|transfer|reduce
+        MATNR TEXT, MEINS TEXT,
+        POLICY TEXT,                  -- abs_level|doc_dem (safety-stock policy used)
+        TARGET_QTY REAL,              -- the stock target the plan protects
+        LIFNR TEXT, FROM_WERKS TEXT,  -- sourcing: vendor or supplying plant
+        QTY REAL, NEED_BY TEXT, ORDER_BY TEXT,
+        LEADTIME_DAYS REAL, LEADTIME_NOTE TEXT,
+        VALUE_INR REAL, RATIONALE TEXT,
+        OPS TEXT,                     -- simulated BAPI ops to release
+        STATUS TEXT,                  -- open|released|declined|undone
+        DOC TEXT,                     -- created document number(s)
+        BEFORE_IMAGE TEXT, VERIFIED TEXT, VERIFY_NOTE TEXT,
+        REJECT_REASON TEXT, ACTOR TEXT,
+        CREATED_AT TEXT, UPDATED_AT TEXT
+    )""",
     "ZLOG": """CREATE TABLE ZLOG (
         LOG_ID INTEGER PRIMARY KEY AUTOINCREMENT,
         TS TEXT, ACTOR TEXT, EVENT TEXT, ACTION_ID TEXT, CAUSE_ID TEXT, DETAIL TEXT
@@ -290,7 +307,11 @@ DELKZ_TEXT = {
 }
 
 DEFAULT_CONFIG = {
-    "auto_execute_enabled": "true",
+    # Automotive pilot policy: the agent recommends and verifies, but every ERP
+    # write is owned by a named business role.  A cheap part can still stop a
+    # vehicle line, so monetary value alone is never an execution authority.
+    "governance_mode": "approval_only",
+    "auto_execute_enabled": "false",
     "max_auto_value_inr": "50000",
     "auto_allowed_types": "convert_planned_to_pr",
     "planner_name": "Planner",

@@ -1,4 +1,4 @@
-"""FastAPI server: REST + SSE for the MRP exception agent, serves frontend/.
+"""FastAPI server for the automotive material-risk decision agent.
 
 Run:  python -m backend.server   (or: uvicorn backend.server:app --reload)
 """
@@ -7,16 +7,17 @@ from __future__ import annotations
 import json
 import os
 import time
+from datetime import date, timedelta
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import agent, db, generate_dataset, mrp_engine
+from . import agent, db, generate_dataset, mrp_engine, supply_planner
 from .sap_schema import DELKZ_TEXT, TABLES
 
-app = FastAPI(title="Compass MRP Exception Agent")
+app = FastAPI(title="Compass Automotive Material Risk Agent")
 
 FRONTEND = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                         "frontend")
@@ -35,11 +36,387 @@ def conn_():
 def bootstrap():
     conn = conn_()
     try:
-        kpis = _kpis(conn)
+        inventory_state = _inventory(conn)
+        kpis = _kpis(conn, inventory_state)
         return {"causes": agent.causes_state(conn), "queue": agent.queue_state(conn),
                 "log": agent.log_state(conn), "config": agent.get_config(conn),
                 "kpis": kpis, "materials": _materials(conn),
-                "dashboard": _dashboard(conn)}
+                "dashboard": _dashboard(conn), "inventory": inventory_state,
+                "supply": supply_planner.state(conn)}
+    finally:
+        conn.close()
+
+
+@app.get("/api/inventory")
+def inventory():
+    conn = conn_()
+    try:
+        return _inventory(conn)
+    finally:
+        conn.close()
+
+
+# health board severity, most urgent first
+INV_STATUSES = ["critical", "below_safety", "supply_late", "excess", "healthy"]
+
+# day-bucket spec for the health strip: (label, first day, last day); the first
+# seven are daily, then weekly, then the remainder of the 60-day horizon
+BUCKET_SPEC = [("Today", 0, 0)] + [(None, k, k) for k in range(1, 7)] + \
+    [("+1w", 7, 13), ("+2w", 14, 20), ("+3w", 21, 27), ("+4w", 28, 34),
+     ("+1m", 35, 60)]
+
+
+def _buckets(series: list[dict], safety: float, weekly: float,
+             anchor: date) -> list[dict]:
+    """AWS-Insights-style health squares: classify the lowest projected balance
+    inside each time bucket."""
+    if not series:
+        return []
+    daily = []
+    idx, bal = 0, series[0]["b"]
+    for day in range(0, 61):
+        ds = db.dats(anchor + timedelta(days=day))
+        while idx < len(series) and series[idx]["d"] <= ds:
+            bal = series[idx]["b"]
+            idx += 1
+        daily.append(bal)
+    out = []
+    for label, a, b in BUCKET_SPEC:
+        lo = min(daily[a:b + 1])
+        if lo < 0:
+            state = "short"
+        elif safety and lo < safety:
+            state = "buffer"
+        elif safety and lo > 3 * safety:
+            # well above target — cash sitting in stock (needs a real target
+            # to compare against, so materials without safety stock stay "ok")
+            state = "excess"
+        else:
+            state = "ok"
+        d0 = anchor + timedelta(days=a)
+        out.append({"label": label or f"{d0.day:02d}.{d0.month:02d}",
+                    "state": state, "min": round(lo, 1)})
+    return out
+
+
+def _daily_projection(series: list[dict], anchor: date, days: int = 7) -> list[dict]:
+    """End-of-day balances for real calendar dates, including days with no move."""
+    if not series:
+        return []
+    ordered = sorted(series, key=lambda p: p["d"])
+    idx, balance = 0, ordered[0]["b"]
+    out = []
+    for offset in range(days):
+        dats = db.dats(anchor + timedelta(days=offset))
+        while idx < len(ordered) and ordered[idx]["d"] <= dats:
+            balance = ordered[idx]["b"]
+            idx += 1
+        out.append({"d": dats, "b": round(balance, 1)})
+    return out
+
+
+def _supplier_leadtime(conn, matnr: str, werks: str = agent.PLANT) -> dict | None:
+    """Current-source lead-time visibility for one purchased material."""
+    marc = db.one(conn, "SELECT BESKZ, PLIFZ FROM MARC WHERE MATNR=? AND WERKS=?",
+                  (matnr, werks))
+    if not marc or marc.get("BESKZ") != "F":
+        return None
+    lifnr = supply_planner.last_vendor(conn, matnr)
+    stats = supply_planner.vendor_stats(conn, matnr)
+    stat = stats.get(lifnr) if lifnr else None
+    if not stat and stats:
+        lifnr, stat = max(stats.items(), key=lambda pair: pair[1]["n"])
+    master = float(marc.get("PLIFZ") or 0)
+    actual = float(stat["median"]) if stat else None
+    variance = round(actual - master, 1) if actual is not None else None
+    on_time = round(100 * stat["rate"], 1) if stat else None
+    master_gap = actual is not None and (master <= 0 or actual > master + max(2, .25 * master))
+    delivery_risk = on_time is not None and on_time < 75
+    delivery_watch = on_time is not None and on_time < 90
+    if actual is None:
+        status = "no_history"
+        issue_type = "no_history"
+    elif master_gap or delivery_risk:
+        status = "at_risk"
+        issue_type = ("planning_and_delivery" if master_gap and delivery_risk else
+                      "master_data_gap" if master_gap else "delivery_reliability")
+    elif (master and actual > 1.1 * master) or delivery_watch:
+        status = "watch"
+        issue_type = "delivery_reliability" if delivery_watch else "master_data_gap"
+    else:
+        status = "reliable"
+        issue_type = "supported"
+    nxt = db.one(conn, """SELECT e.EINDT, (e.MENGE-e.WEMNG) AS QTY, k.EBELN
+                           FROM EKET e JOIN EKPO p ON p.EBELN=e.EBELN AND p.EBELP=e.EBELP
+                           JOIN EKKO k ON k.EBELN=p.EBELN
+                           WHERE p.MATNR=? AND p.WERKS=? AND k.LIFNR=?
+                             AND IFNULL(p.LOEKZ,'')='' AND (e.MENGE-e.WEMNG)>0
+                           ORDER BY e.EINDT LIMIT 1""", (matnr, werks, lifnr)) if lifnr else None
+    return {
+        "matnr": matnr, "material": agent.maktx(conn, matnr),
+        "lifnr": lifnr, "supplier": agent.vendor_name(conn, lifnr) if lifnr else "",
+        "master_days": master, "actual_days": actual, "variance_days": variance,
+        "on_time_rate": on_time, "receipts": stat["n"] if stat else 0,
+        "status": status, "issue_type": issue_type,
+        "next_delivery": nxt["EINDT"] if nxt else "",
+        "next_delivery_qty": round(nxt["QTY"], 1) if nxt else 0,
+        "next_po": nxt["EBELN"] if nxt else "",
+        "recommendation": (
+            f"Use {actual:.0f} days for planning and review PLIFZ ({master:.0f})"
+            if master_gap and actual is not None else
+            f"Planning lead time matches history; agree a supplier recovery plan for {on_time:.0f}% on-time delivery"
+            if delivery_risk else
+            "Monitor delivery reliability over the next receipts before changing master data"
+            if delivery_watch else
+            "Monitor the next receipts before changing master data"
+            if status == "no_history" else
+            "Lead-time setting and delivery history are within tolerance"),
+    }
+
+
+def _leadtime_summary(rows: list[dict]) -> dict:
+    counts = {k: 0 for k in ("at_risk", "watch", "reliable", "no_history")}
+    for row in rows:
+        counts[row["status"]] += 1
+    ordered = sorted(rows, key=lambda r: (
+        {"at_risk": 0, "watch": 1, "no_history": 2, "reliable": 3}[r["status"]],
+        -(r["variance_days"] or 0)))
+    planning_gaps = sum(r.get("issue_type") in ("master_data_gap", "planning_and_delivery")
+                        for r in rows)
+    delivery_risks = sum(r.get("issue_type") in ("delivery_reliability", "planning_and_delivery")
+                         and r["status"] == "at_risk" for r in rows)
+    return {"counts": counts, "tracked": len(rows), "rows": ordered,
+            "planning_gaps": planning_gaps, "delivery_risks": delivery_risks}
+
+
+def _inventory(conn) -> dict:
+    """Per-material stock-health board for the main plant, computed from the
+    persisted MRP list (MDKP/MDTB) plus stock (MARD) and master data."""
+    plant = agent.PLANT
+    cause_of: dict[str, dict] = {}
+    for c in db.rows(conn, "SELECT CAUSE_ID, MATERIALS, STATUS FROM ZCAUSE"):
+        if c["STATUS"] in ("verified", "rejected"):
+            continue
+        for m in json.loads(c["MATERIALS"] or "[]"):
+            cause_of.setdefault(m, {"cause_id": c["CAUSE_ID"], "status": c["STATUS"]})
+    out, as_of = [], ""
+    summary = {s: 0 for s in INV_STATUSES}
+    total_value = 0.0
+    lead_times: list[dict] = []
+    for kp in db.rows(conn, "SELECT * FROM MDKP WHERE PLWRK=? ORDER BY MATNR", (plant,)):
+        matnr = kp["MATNR"]
+        as_of = kp["DSDAT"] or as_of
+        mara = db.one(conn, "SELECT MTART, MEINS FROM MARA WHERE MATNR=?", (matnr,)) or {}
+        st = db.one(conn, "SELECT SUM(LABST) AS L, SUM(SPEME) AS S FROM MARD "
+                          "WHERE MATNR=? AND WERKS=?", (matnr, plant)) or {}
+        stock, blocked = st.get("L") or 0, st.get("S") or 0
+        tb = db.rows(conn, "SELECT DELKZ, MNG01, AUSNR, DAT00 FROM MDTB "
+                     "WHERE DTNUM=? ORDER BY DTPOS", (kp["DTNUM"],))
+        incoming = sum(r["MNG01"] or 0 for r in tb
+                       if r["DELKZ"] in ("BE", "BA", "PA", "FE", "U1")
+                       and (r["MNG01"] or 0) > 0)
+        demand = -sum(r["MNG01"] or 0 for r in tb if r["DELKZ"] in ("VC", "SB"))
+        excs = sorted({r["AUSNR"] for r in tb if r["AUSNR"]})
+        daily = demand / mrp_engine.HORIZON_DAYS if demand > 0 else 0
+        cover = round(stock / daily, 1) if daily else None
+        # projected physical balance event by event, plus when risk first hits
+        anchor = db.from_dats(kp["DSDAT"]) if kp["DSDAT"] else date.today()
+        safety = kp["EISBE"] or 0
+        series, bal = [], 0.0
+        shortfall_in = buffer_in = None
+        for r in tb:
+            if r["DELKZ"] == "SH":
+                continue
+            if r["DELKZ"] == "WB":
+                bal = r["MNG01"] or 0
+            else:
+                bal += r["MNG01"] or 0
+            series.append({"d": r["DAT00"], "b": round(bal, 1)})
+            days = max(0, (db.from_dats(r["DAT00"]) - anchor).days)
+            if bal < 0 and shortfall_in is None:
+                shortfall_in = days
+            if safety and bal < safety and buffer_in is None:
+                buffer_in = days
+        horizon_totals = {}
+        for horizon in (7, 30, 60):
+            end = db.dats(anchor + timedelta(days=horizon - 1))
+            current = [r for r in tb if (r["DAT00"] or "") <= end]
+            horizon_totals[str(horizon)] = {
+                "incoming": round(sum(r["MNG01"] or 0 for r in current
+                                      if r["DELKZ"] in ("BE", "BA", "PA", "FE", "U1")
+                                      and (r["MNG01"] or 0) > 0), 1),
+                "demand": round(-sum(r["MNG01"] or 0 for r in current
+                                     if r["DELKZ"] in ("VC", "SB")), 1),
+            }
+        # a negative projected balance means stock physically runs out before
+        # supply lands, even when every demand is nominally covered (no exc 40)
+        if "40" in excs or (kp["BERW1"] is not None and kp["BERW1"] < 0):
+            status = "critical"
+        elif "96" in excs:
+            status = "below_safety"
+        elif any(x in excs for x in ("07", "10", "05", "06")):
+            status = "supply_late"
+        elif any(x in excs for x in ("15", "20", "25")):
+            status = "excess"
+        else:
+            status = "healthy"
+        value = round(stock * agent.price_of(conn, matnr, plant), 2)
+        total_value += value
+        summary[status] += 1
+        info = cause_of.get(matnr)
+        lead_time = _supplier_leadtime(conn, matnr, plant)
+        if lead_time:
+            lead_times.append(lead_time)
+        out.append({"matnr": matnr, "name": agent.maktx(conn, matnr),
+                    "mtart": mara.get("MTART", ""),
+                    "meins": kp["MEINS"] or mara.get("MEINS", ""),
+                    "stock": stock, "blocked": blocked, "safety": kp["EISBE"] or 0,
+                    "min_projected": kp["BERW1"], "incoming": round(incoming, 1),
+                    "demand": round(demand, 1), "cover_days": cover, "value": value,
+                    "status": status, "excs": excs,
+                    "n_alerts": sum(1 for r in tb if r["AUSNR"]),
+                    "projection": series,
+                    "daily_7": _daily_projection(series, anchor),
+                    "horizon_totals": horizon_totals,
+                    "buckets": _buckets(series, safety,
+                                        demand / (mrp_engine.HORIZON_DAYS / 7)
+                                        if demand > 0 else 0, anchor),
+                    "risk_shortfall_days": shortfall_in,
+                    "risk_buffer_days": buffer_in,
+                    "lead_time": lead_time,
+                    "cause_id": info["cause_id"] if info else "",
+                    "cause_status": info["status"] if info else ""})
+    out.sort(key=lambda r: (INV_STATUSES.index(r["status"]),
+                            r["cover_days"] if r["cover_days"] is not None else 1e9))
+    lead_summary = _leadtime_summary(lead_times)
+    today = _inventory_today(conn, out, summary, total_value, as_of, lead_summary)
+    return {"rows": out, "summary": summary, "total": len(out),
+            "total_value": round(total_value, 2), "as_of": as_of,
+            "lead_times": lead_summary, "today": today,
+            "decisions": _inventory_decisions(out, as_of)}
+
+
+def _inventory_today(conn, rows: list[dict], summary: dict, total_value: float,
+                     as_of: str, lead_times: dict) -> dict:
+    """High-level inventory position for the morning SCM review.
+
+    Counts are deliberately document/material counts; unlike quantities, they
+    remain meaningful when the board mixes EA, KG, and other units.
+    """
+    end_7 = db.dats(db.from_dats(as_of) + timedelta(days=6)) if as_of else "99999999"
+    open_po = db.one(conn, """SELECT COUNT(*) AS N FROM (
+        SELECT p.EBELN, p.EBELP FROM EKPO p JOIN EKET e
+          ON e.EBELN=p.EBELN AND e.EBELP=p.EBELP
+        WHERE p.WERKS=? AND IFNULL(p.LOEKZ,'')='' AND IFNULL(p.ELIKZ,'')=''
+          AND (e.MENGE-e.WEMNG)>0 GROUP BY p.EBELN,p.EBELP)""", (agent.PLANT,))["N"]
+    open_pr = db.one(conn, """SELECT COUNT(*) AS N FROM EBAN
+        WHERE WERKS=? AND IFNULL(LOEKZ,'')=''""", (agent.PLANT,))["N"]
+    due_7 = db.one(conn, """SELECT COUNT(*) AS N FROM EKET e JOIN EKPO p
+        ON p.EBELN=e.EBELN AND p.EBELP=e.EBELP
+        WHERE p.WERKS=? AND IFNULL(p.LOEKZ,'')='' AND (e.MENGE-e.WEMNG)>0
+          AND e.EINDT>=? AND e.EINDT<=?""", (agent.PLANT, as_of, end_7))["N"]
+    overdue = db.one(conn, """SELECT COUNT(*) AS N FROM EKET e JOIN EKPO p
+        ON p.EBELN=e.EBELN AND p.EBELP=e.EBELP
+        WHERE p.WERKS=? AND IFNULL(p.LOEKZ,'')='' AND (e.MENGE-e.WEMNG)>0
+          AND e.EINDT<?""", (agent.PLANT, as_of))["N"]
+    pending = db.one(conn, "SELECT COUNT(*) AS N FROM ZACTION "
+                           "WHERE STATUS='pending_approval'")["N"]
+    blocked_rows = [r for r in rows if r["blocked"] > 0]
+    blocked_value = sum(r["blocked"] * agent.price_of(conn, r["matnr"], agent.PLANT)
+                        for r in blocked_rows)
+    attention = len(rows) - (summary.get("healthy") or 0)
+    critical = summary.get("critical") or 0
+    if critical:
+        status, headline = "critical", f"Act today: {critical} material{'s' if critical != 1 else ''} can run short"
+    elif attention:
+        status, headline = "watch", f"Stable, with {attention} material{'s' if attention != 1 else ''} needing attention"
+    else:
+        status, headline = "healthy", "Inventory is healthy against the current build plan"
+    return {
+        "as_of": as_of, "status": status, "headline": headline,
+        "total_parts": len(rows), "healthy_parts": summary.get("healthy") or 0,
+        "attention_parts": attention, "critical_parts": critical,
+        "health_pct": round(100 * (summary.get("healthy") or 0) / len(rows), 1) if rows else 0,
+        "stock_value": round(total_value, 2),
+        "attention_value": round(sum(r["value"] for r in rows if r["status"] != "healthy"), 2),
+        "open_po_lines": open_po, "open_pr_lines": open_pr,
+        "receipts_due_7d": due_7, "overdue_receipts": overdue,
+        "open_actions": pending, "blocked_parts": len(blocked_rows),
+        "blocked_value": round(blocked_value, 2),
+        "suppliers_at_risk": lead_times["counts"].get("at_risk", 0),
+        "summary": (f"{summary.get('healthy', 0)} of {len(rows)} materials are healthy; "
+                    f"{open_po} PO lines and {open_pr} requisitions remain open. "
+                    f"{pending} governed action{'s' if pending != 1 else ''} await approval."),
+    }
+
+
+def _inventory_decisions(rows: list[dict], as_of: str) -> list[dict]:
+    """Always-available recommendations, even before the deeper agent scan.
+
+    These are read-only decision prompts derived from the current MRP list.
+    They do not create SAP actions and therefore cannot bypass governance.
+    """
+    decisions = []
+    for r in rows:
+        status, lt = r["status"], r.get("lead_time")
+        if status == "healthy" and (not lt or lt["status"] != "at_risk"):
+            continue
+        days = r["risk_shortfall_days"]
+        if days is None:
+            days = r["risk_buffer_days"]
+        risk_date = db.dats(db.from_dats(as_of) + timedelta(days=days)) \
+            if as_of and days is not None else ""
+        if status == "critical":
+            queue, owner = "protect_production", "Material planner"
+            priority = "P1" if days is None or days <= 7 else "P2"
+            action = (f"Cover the projected shortage before {risk_date}"
+                      if risk_date else "Cover the projected shortage now")
+            reason = (f"Projected balance falls below zero in {days} day(s)."
+                      if days is not None else "The current MRP list contains an uncovered requirement.")
+        elif status == "below_safety":
+            queue, owner, priority = "protect_production", "Material planner", "P2"
+            action = "Confirm the next receipt and restore the safety buffer"
+            reason = "Projected stock is below the approved safety-stock setting."
+        elif status == "excess":
+            queue, owner, priority = "release_cash", "Inventory controller", "P3"
+            action = "Review open supply for deferral, reduction, or cancellation"
+            reason = "Supply exceeds the current build-plan requirement."
+        else:
+            queue, owner, priority = "stabilize_inbound", "Buyer", "P2"
+            action = "Confirm supplier recovery date and reschedule the open receipt"
+            reason = "An inbound supply element is late against its requirement date."
+        if status == "healthy" and lt and lt["status"] == "at_risk":
+            queue, priority = "stabilize_inbound", "P2"
+            if lt.get("issue_type") in ("master_data_gap", "planning_and_delivery"):
+                owner = "Master-data owner"
+                action = f"Review planning lead time: SAP {lt['master_days']:.0f}d vs actual {lt['actual_days']:.0f}d"
+            else:
+                owner = "Buyer"
+                action = f"Agree a supplier recovery plan for {lt['on_time_rate']:.0f}% on-time delivery"
+            reason = f"Receipt history covers {lt['receipts']} receipts; {lt['recommendation']}"
+        decisions.append({
+            "decision_id": f"INV-{r['matnr']}", "matnr": r["matnr"],
+            "material": r["name"], "decision_queue": queue,
+            "priority": priority, "status": status, "days_to_risk": days,
+            "risk_date": risk_date, "recommended_action": action,
+            "rationale": reason, "owner": owner, "approver": owner,
+            "confidence": "high" if r["projection"] else "medium",
+            "stock": r["stock"], "safety": r["safety"], "value_inr": r["value"],
+        })
+    order = {"P1": 0, "P2": 1, "P3": 2}
+    return sorted(decisions, key=lambda r: (order[r["priority"]],
+                                            r["days_to_risk"] if r["days_to_risk"] is not None else 999,
+                                            r["material"]))
+
+
+@app.get("/api/lead-times")
+def lead_times():
+    conn = conn_()
+    try:
+        rows = [_supplier_leadtime(conn, r["MATNR"], agent.PLANT) for r in
+                db.rows(conn, "SELECT MATNR FROM MARC WHERE WERKS=? AND BESKZ='F'",
+                        (agent.PLANT,))]
+        return _leadtime_summary([r for r in rows if r])
     finally:
         conn.close()
 
@@ -61,7 +438,6 @@ def _dashboard(conn) -> dict:
         FROM MDTB t LEFT JOIN T458A a ON a.AUSNR = t.AUSNR
         WHERE t.AUSNR != '' GROUP BY t.AUSNR ORDER BY N DESC""")
     ladder, oem, stoppage = [], {}, {"HIGH": 0, "MEDIUM": 0, "LOW": 0}
-    open_rev = 0.0
     for c in db.rows(conn, "SELECT * FROM ZCAUSE ORDER BY IMPACT_SCORE DESC"):
         is_open = c["STATUS"] not in ("verified", "rejected")
         ladder.append({
@@ -73,10 +449,12 @@ def _dashboard(conn) -> dict:
         if is_open:
             stoppage[c["STOPPAGE_RISK"] or "LOW"] = \
                 stoppage.get(c["STOPPAGE_RISK"] or "LOW", 0) + 1
-            open_rev += c["REVENUE_AT_RISK"] or 0
-            for s in json.loads(c["PEGGING"] or "{}").get("sales", []):
-                if s.get("customer"):
-                    oem[s["customer"]] = oem.get(s["customer"], 0) + (s.get("value") or 0)
+    # distinct-order exposure (per-cause figures overlap on shared orders)
+    exposure = _exposure(conn)
+    open_rev = sum(e["value"] for e in exposure.values())
+    for e in exposure.values():
+        if e["customer"]:
+            oem[e["customer"]] = oem.get(e["customer"], 0) + e["value"]
     pending = [{"action_id": a["ACTION_ID"], "cause_id": a["CAUSE_ID"],
                 "title": a["TITLE"], "type": a["ACTION_TYPE"], "bapi": a["BAPI"],
                 "value": a["VALUE_INR"] or 0, "risk": a["RISK"]}
@@ -93,21 +471,128 @@ def _dashboard(conn) -> dict:
             "stoppage": stoppage, "open_revenue": round(open_rev, 2),
             "pending": pending,
             "queue_value": round(sum(p["value"] for p in pending), 2),
-            "verified": verified, "verify_failed": failed}
+            "verified": verified, "verify_failed": failed,
+            "models": _models(conn)}
 
 
-def _kpis(conn) -> dict:
+def _models(conn) -> list[dict]:
+    """Per vehicle model: build rate, dealer order book, and how much of it the
+    open component issues put at risk (traced through the pegging)."""
+    at_risk: dict[str, float] = {}
+    for key, e in _exposure(conn).items():
+        vbeln, posnr = key.split("/")
+        vbap = db.one(conn, "SELECT MATNR FROM VBAP WHERE VBELN=? AND POSNR=?",
+                      (vbeln, posnr))
+        if vbap:
+            at_risk[vbap["MATNR"]] = at_risk.get(vbap["MATNR"], 0) + e["value"]
+    causes_by_model: dict[str, list] = {}
+    for c in db.rows(conn, "SELECT CAUSE_ID, TITLE, STATUS, PEGGING FROM ZCAUSE"):
+        if c["STATUS"] in ("verified", "rejected"):
+            continue
+        for m in {s.get("matnr") for s in
+                  json.loads(c["PEGGING"] or "{}").get("sales", [])}:
+            if m:
+                causes_by_model.setdefault(m, []).append(
+                    {"cause_id": c["CAUSE_ID"], "title": c["TITLE"]})
+    out = []
+    for r in db.rows(conn, """SELECT a.MATNR, k.MAKTX FROM MARA a
+                              JOIN MAKT k ON k.MATNR = a.MATNR
+                              WHERE a.MTART='FERT' ORDER BY a.MATNR"""):
+        m = r["MATNR"]
+        ob = db.one(conn, """SELECT SUM(p.NETWR) AS V FROM VBAP p
+                             WHERE p.MATNR=? AND IFNULL(p.ABGRU,'')=''""", (m,))
+        wk = db.one(conn, """SELECT SUM(e.WMENG) AS Q FROM VBEP e
+                             JOIN VBAP p ON p.VBELN=e.VBELN AND p.POSNR=e.POSNR
+                             WHERE p.MATNR=? AND IFNULL(p.ABGRU,'')=''""", (m,))
+        kun = db.one(conn, """SELECT n.NAME1 AS NAME FROM VBAK v
+                              JOIN VBAP p ON p.VBELN = v.VBELN
+                              JOIN KNA1 n ON n.KUNNR = v.KUNNR
+                              WHERE p.MATNR=? AND IFNULL(p.ABGRU,'')=''
+                              LIMIT 1""", (m,))
+        order_value = ob["V"] or 0
+        risk = min(at_risk.get(m, 0.0), order_value)
+        out.append({"matnr": m, "name": r["MAKTX"],
+                    "customer": kun["NAME"] if kun else "",
+                    "weekly": round((wk["Q"] or 0) / 6),
+                    "order_value": round(order_value, 2),
+                    "at_risk": round(risk, 2),
+                    "risk_pct": round(100 * risk / order_value, 1)
+                    if order_value else 0,
+                    "causes": causes_by_model.get(m, [])})
+    out.sort(key=lambda x: -x["at_risk"])
+    return out
+
+
+def _exposure(conn) -> dict[str, dict]:
+    """At-risk value per DISTINCT sales order line across open causes.
+    Causes often peg the same orders — summing per-cause figures would
+    double-count, which gets absurd at vehicle prices."""
+    best: dict[str, dict] = {}
+    for c in db.rows(conn, "SELECT PEGGING, STATUS FROM ZCAUSE"):
+        if c["STATUS"] in ("verified", "rejected"):
+            continue
+        for s in json.loads(c["PEGGING"] or "{}").get("sales", []):
+            k = f"{s.get('vbeln')}/{s.get('posnr')}"
+            v = s.get("value") or 0
+            if k not in best or v > best[k]["value"]:
+                best[k] = {"value": v, "qty": s.get("qty") or 0,
+                           "matnr": s.get("matnr") or "",
+                           "customer": s.get("customer") or ""}
+    return best
+
+
+def _avoidable_commitment(conn) -> tuple[float, int]:
+    """Potential supply release, deduplicated when two engines flag one material."""
+    by_material: dict[str, float] = {}
+    supply_planner.ensure_table(conn)
+    for r in db.rows(conn, "SELECT MATNR, VALUE_INR FROM ZSPLAN "
+                           "WHERE STATUS='open' AND RTYPE='reduce'"):
+        by_material[r["MATNR"]] = max(by_material.get(r["MATNR"], 0),
+                                       r["VALUE_INR"] or 0)
+    for r in db.rows(conn, "SELECT c.MATERIALS, a.PARAMS, a.VALUE_INR FROM ZACTION a "
+                           "JOIN ZCAUSE c ON c.CAUSE_ID=a.CAUSE_ID "
+                           "WHERE a.STATUS='pending_approval' "
+                           "AND a.ACTION_TYPE='fix_safety_stock'"):
+        mats = {op.get("matnr") for op in json.loads(r["PARAMS"] or "[]")
+                if op.get("matnr")}
+        if not mats:
+            mats = set(json.loads(r["MATERIALS"] or "[]"))
+        if not mats:
+            continue
+        value_each = (r["VALUE_INR"] or 0) / len(mats)
+        for matnr in mats:
+            by_material[matnr] = max(by_material.get(matnr, 0), value_each)
+    return round(sum(by_material.values()), 2), len(by_material)
+
+
+def _kpis(conn, inventory_state: dict | None = None) -> dict:
     excs = db.one(conn, "SELECT COUNT(*) AS N FROM MDTB WHERE AUSNR != ''")["N"]
     mats = db.one(conn, "SELECT COUNT(DISTINCT k.MATNR) AS N FROM MDTB t "
                         "JOIN MDKP k ON k.DTNUM=t.DTNUM WHERE t.AUSNR != ''")["N"]
-    rev = db.one(conn, "SELECT SUM(REVENUE_AT_RISK) AS S FROM ZCAUSE "
-                       "WHERE STATUS NOT IN ('verified','rejected')")["S"] or 0
+    rev = round(sum(e["value"] for e in _exposure(conn).values()), 2)
     pend = db.one(conn, "SELECT COUNT(*) AS N FROM ZACTION "
                         "WHERE STATUS='pending_approval'")["N"]
     autos = db.one(conn, "SELECT COUNT(*) AS N FROM ZACTION "
                          "WHERE STATUS='auto_executed'")["N"]
+    open_causes = [c for c in agent.causes_state(conn)
+                   if c["status"] not in ("verified", "rejected")]
+    inv = inventory_state or _inventory(conn)
+    fallback_p1 = [d for d in inv.get("decisions", [])
+                   if d["priority"] == "P1" and d["decision_queue"] == "protect_production"]
+    p1 = sum(1 for c in open_causes if c["priority"] == "P1") if open_causes else len(fallback_p1)
+    exposure = _exposure(conn)
+    units = round(sum(e.get("qty") or 0 for e in exposure.values()), 1)
+    shortage_dates = [db.dats(db.from_dats(inv["as_of"]) + timedelta(days=r["risk_shortfall_days"]))
+                      for r in inv.get("rows", []) if r["risk_shortfall_days"] is not None]
+    avoidable, avoidable_items = _avoidable_commitment(conn)
     return {"exceptions": excs, "materials": mats, "revenue_at_risk": rev,
-            "pending": pend, "auto_executed": autos}
+            "pending": pend, "auto_executed": autos,
+            "p1_risks": p1, "vehicle_units_at_risk": units,
+            "earliest_shortage": min(shortage_dates) if shortage_dates else "",
+            "avoidable_commitment": avoidable,
+            "avoidable_items": avoidable_items,
+            "review_complete": bool(open_causes), "data_as_of": inv.get("as_of", ""),
+            "governance_mode": "approval_only"}
 
 
 def _materials(conn) -> list[dict]:
@@ -119,6 +604,188 @@ def _materials(conn) -> list[dict]:
         ORDER BY m.MTART DESC, m.MATNR""")
 
 
+# ---------------------------------------------------------------- supply planner
+
+@app.get("/api/supply/state")
+def supply_state():
+    conn = conn_()
+    try:
+        return supply_planner.state(conn)
+    finally:
+        conn.close()
+
+
+@app.post("/api/supply/plan")
+def supply_plan():
+    conn = conn_()
+    try:
+        summary = supply_planner.generate_plan(conn)
+        return {"summary": summary, **supply_planner.state(conn)}
+    finally:
+        conn.close()
+
+
+class ReleaseBody(BaseModel):
+    actor: str = "Buyer"
+    qty: float | None = None
+    eindt: str | None = None
+
+
+class DeclineBody(BaseModel):
+    actor: str = "Buyer"
+    reason: str
+
+
+@app.post("/api/supply/recs/{rec_id}/release")
+def supply_release(rec_id: str, body: ReleaseBody):
+    conn = conn_()
+    try:
+        result = supply_planner.release_rec(conn, rec_id, body.actor,
+                                            body.qty, body.eindt)
+        return {"result": result, **supply_planner.state(conn)}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    finally:
+        conn.close()
+
+
+@app.post("/api/supply/recs/{rec_id}/decline")
+def supply_decline(rec_id: str, body: DeclineBody):
+    conn = conn_()
+    try:
+        supply_planner.decline_rec(conn, rec_id, body.actor, body.reason)
+        return supply_planner.state(conn)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    finally:
+        conn.close()
+
+
+@app.post("/api/supply/recs/{rec_id}/undo")
+def supply_undo(rec_id: str, body: ReleaseBody):
+    conn = conn_()
+    try:
+        supply_planner.undo_rec(conn, rec_id, body.actor)
+        return supply_planner.state(conn)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- network map
+
+# city -> (lat, lon); the map is a schematic with true relative geography
+CITY_GEO = {
+    "Pune": (18.52, 73.86), "Chakan": (18.76, 73.84),
+    "Hyderabad": (17.38, 78.48), "Coimbatore": (11.02, 76.97),
+    "Rajkot": (22.30, 70.80), "Noida": (28.57, 77.32),
+    "Ludhiana": (30.90, 75.85), "Chennai": (13.08, 80.27),
+    "Bengaluru": (12.97, 77.59), "Indore": (22.72, 75.86),
+    "Hosur": (12.74, 77.83), "Gurugram": (28.46, 77.03),
+    "Aurangabad": (19.88, 75.34), "Kolhapur": (16.70, 74.24),
+    "Nashik": (20.00, 73.79),
+}
+
+
+@app.get("/api/network")
+def network():
+    conn = conn_()
+    try:
+        return _network(conn)
+    finally:
+        conn.close()
+
+
+def _network(conn) -> dict:
+    inv = _inventory(conn)
+    today_s = db.dats(date.today())
+
+    plant = {"kind": "plant", "id": agent.PLANT, "name": "Chakan vehicle plant",
+             "city": "Chakan", "geo": CITY_GEO["Chakan"], "summary": inv["summary"],
+             "total": inv["total"],
+             "attention": inv["total"] - (inv["summary"].get("healthy") or 0),
+             "products": [{"matnr": r["matnr"], "name": r["name"],
+                           "status": r["status"], "buckets": r["buckets"],
+                           "cause_id": r["cause_id"]}
+                          for r in inv["rows"]]}
+
+    # Nashik (1100): stock-holding sister plant — what could be transferred
+    chakan_rows = db.rows(conn, """
+        SELECT d.MATNR, SUM(d.LABST) AS QTY FROM MARD d
+        WHERE d.WERKS='1100' AND d.LABST > 0 GROUP BY d.MATNR""")
+    chakan = {"kind": "warehouse", "id": "1100", "name": "Nashik plant depot",
+              "city": "Nashik", "geo": CITY_GEO["Nashik"],
+              "stock": [{"matnr": r["MATNR"], "name": agent.maktx(conn, r["MATNR"]),
+                         "qty": r["QTY"]} for r in chakan_rows]}
+    sto_pending = db.one(conn, """SELECT COUNT(*) AS N FROM ZACTION
+        WHERE ACTION_TYPE='create_sto' AND STATUS IN ('proposed','pending_approval')""")["N"] > 0
+
+    vendors = []
+    for v in db.rows(conn, "SELECT * FROM LFA1 ORDER BY LIFNR"):
+        vendor_lt = [r for r in inv["lead_times"]["rows"] if r["lifnr"] == v["LIFNR"]]
+        actual_lt = [r["actual_days"] for r in vendor_lt if r["actual_days"] is not None]
+        planned_lt = [r["master_days"] for r in vendor_lt if r["master_days"]]
+        otd = [r["on_time_rate"] for r in vendor_lt if r["on_time_rate"] is not None]
+        pos = db.rows(conn, """
+            SELECT DISTINCT k.EBELN, p.MATNR, e.EINDT FROM EKKO k
+            JOIN EKPO p ON p.EBELN=k.EBELN
+            JOIN EKET e ON e.EBELN=p.EBELN AND e.EBELP=p.EBELP
+            WHERE k.LIFNR=? AND IFNULL(p.LOEKZ,'')='' AND IFNULL(p.ELIKZ,'')=''
+              AND (e.MENGE - IFNULL(e.WEMNG,0)) > 0
+            ORDER BY e.EINDT""", (v["LIFNR"],))
+        late_nrs = {r["DELNR"] for r in db.rows(conn, """
+            SELECT DISTINCT t.DELNR FROM MDTB t JOIN EKKO k ON k.EBELN=t.DELNR
+            WHERE k.LIFNR=? AND t.DELKZ IN ('BE','U1')
+              AND t.AUSNR IN ('07','10')""", (v["LIFNR"],))}
+        vendors.append({
+            "kind": "vendor", "id": v["LIFNR"], "name": v["NAME1"],
+            "city": v["ORT01"], "geo": CITY_GEO.get(v["ORT01"], CITY_GEO["Pune"]),
+            "open_pos": len({p["EBELN"] for p in pos}), "late_pos": len(late_nrs),
+            "lead_time": {
+                "planned_days": round(sum(planned_lt) / len(planned_lt), 1) if planned_lt else None,
+                "actual_days": round(sum(actual_lt) / len(actual_lt), 1) if actual_lt else None,
+                "on_time_rate": round(sum(otd) / len(otd), 1) if otd else None,
+                "materials": len(vendor_lt),
+                "at_risk": sum(1 for r in vendor_lt if r["status"] == "at_risk"),
+            },
+            "pos": [{"ebeln": p["EBELN"], "matnr": p["MATNR"],
+                     "name": agent.maktx(conn, p["MATNR"]), "eindt": p["EINDT"],
+                     "late": p["EBELN"] in late_nrs or p["EINDT"] < today_s}
+                    for p in pos[:6]]})
+
+    # customer exposure over distinct at-risk orders (no double counting)
+    exposure: dict[str, dict] = {}
+    for key, e in _exposure(conn).items():
+        if not e["customer"]:
+            continue
+        agg = exposure.setdefault(e["customer"], {"value": 0.0, "orders": set()})
+        agg["value"] += e["value"]
+        agg["orders"].add(key.split("/")[0])
+    customers = []
+    for k in db.rows(conn, "SELECT * FROM KNA1 ORDER BY KUNNR"):
+        exp = exposure.get(k["NAME1"], {"value": 0.0, "orders": set()})
+        n_orders = db.one(conn, "SELECT COUNT(*) AS N FROM VBAK WHERE KUNNR=?",
+                          (k["KUNNR"],))["N"]
+        customers.append({
+            "kind": "customer", "id": k["KUNNR"], "name": k["NAME1"],
+            "city": k["ORT01"], "geo": CITY_GEO.get(k["ORT01"], CITY_GEO["Pune"]),
+            "revenue_at_risk": round(exp["value"], 2),
+            "orders_at_risk": len([o for o in exp["orders"] if o]),
+            "orders_open": n_orders})
+
+    lanes = [{"frm": v["id"], "to": agent.PLANT, "kind": "supply",
+              "late": v["late_pos"] > 0} for v in vendors]
+    if chakan["stock"]:
+        lanes.append({"frm": "1100", "to": agent.PLANT, "kind": "sto",
+                      "active": sto_pending})
+    lanes += [{"frm": agent.PLANT, "to": c["id"], "kind": "sales",
+               "at_risk": c["revenue_at_risk"] > 0} for c in customers]
+
+    return {"plant": plant, "warehouse": chakan, "vendors": vendors,
+            "customers": customers, "lanes": lanes, "sto_pending": sto_pending}
+
+
 # ---------------------------------------------------------------- agent scan (SSE)
 
 @app.post("/api/agent/scan")
@@ -126,19 +793,100 @@ def _materials(conn) -> list[dict]:
 def scan_stream():
     def gen():
         conn = conn_()
+        it = agent.scan(conn)
         try:
-            for ev in agent.scan(conn):
+            for ev in it:
                 yield f"data: {json.dumps(ev)}\n\n"
                 if ev["type"] in ("narration", "status", "card"):
                     time.sleep(NARRATION_DELAY)
                 if ev["type"] == "reasoning":
                     pass  # frontend types it out client-side
+            # One daily review produces both the risk diagnosis and a governed
+            # supply proposal.  They remain separate engines internally but are
+            # one planner workflow in the product.
+            summary = supply_planner.generate_plan(conn)
+            yield f"data: {json.dumps({'type': 'supply', 'summary': summary, **supply_planner.state(conn)})}\n\n"
             yield f"data: {json.dumps({'type': 'kpi', 'kpis': _kpis(conn)})}\n\n"
+        except GeneratorExit:
+            # client disconnected mid-stream (tab closed / navigation): finish
+            # the scan cycle anyway so the board is never left half-written
+            for _ in it:
+                pass
+            supply_planner.generate_plan(conn)
+            raise
         finally:
             conn.close()
     return StreamingResponse(gen(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache",
                                       "X-Accel-Buffering": "no"})
+
+
+# ---------------------------------------------------------------- fix preview
+
+@app.post("/api/actions/{action_id}/preview")
+def preview_action(action_id: str):
+    conn = conn_()
+    try:
+        return _preview(conn, action_id)
+    finally:
+        conn.close()
+
+
+def _preview(conn, action_id: str) -> dict:
+    """Simulate a pending fix and return projected stock before vs after, per
+    affected material. All changes happen inside the open transaction and are
+    rolled back — nothing persists."""
+    a = db.one(conn, "SELECT * FROM ZACTION WHERE ACTION_ID=?", (action_id,))
+    if not a:
+        raise HTTPException(404, f"unknown action {action_id}")
+    cause = db.one(conn, "SELECT * FROM ZCAUSE WHERE CAUSE_ID=?", (a["CAUSE_ID"],))
+    ops = json.loads(a["PARAMS"] or "[]")
+    mats = {cl["matnr"] for cl in json.loads(cause["EXCEPTIONS"] or "[]")} if cause else set()
+    mats |= {op["matnr"] for op in ops if op.get("matnr")}
+    matlist = [(m, agent.PLANT) for m in sorted(mats)]
+    today = date.today()
+    before = mrp_engine.run_mrp(conn, materials=matlist, today=today, persist=False)
+    try:
+        for op in ops:
+            agent.apply_op(conn, dict(op), today)
+        after = mrp_engine.run_mrp(conn, materials=matlist, today=today, persist=False)
+    finally:
+        conn.rollback()   # preview only — nothing persists
+    out = []
+    for m, w in matlist:
+        b, aft = before.get((m, w)), after.get((m, w))
+        if not b or not aft:
+            continue
+        out.append({"matnr": m, "name": agent.maktx(conn, m),
+                    "meins": _meins(conn, m), "safety": b["eisbe"],
+                    "before": _phys_series(b, today),
+                    "after": _phys_series(aft, today),
+                    "before_min": round(b["min_physical"], 1),
+                    "after_min": round(aft["min_physical"], 1),
+                    "exc_before": len(b["exceptions"]),
+                    "exc_after": len(aft["exceptions"])})
+    return {"action_id": action_id, "cause_id": a["CAUSE_ID"],
+            "title": a["TITLE"], "value_inr": a["VALUE_INR"] or 0,
+            "materials": out,
+            "exc_before": sum(x["exc_before"] for x in out),
+            "exc_after": sum(x["exc_after"] for x in out)}
+
+
+def _phys_series(res: dict, today: date) -> list[dict]:
+    """Projected physical balance as (date, balance) event points."""
+    bal = res["stock"]
+    pts = [{"d": db.dats(today), "b": round(bal, 1)}]
+    for el in res["elements"]:
+        if el["delkz"] in ("WB", "SH"):
+            continue
+        bal += el["qty"]
+        pts.append({"d": el["date"], "b": round(bal, 1)})
+    return pts
+
+
+def _meins(conn, matnr: str) -> str:
+    r = db.one(conn, "SELECT MEINS FROM MARA WHERE MATNR=?", (matnr,))
+    return r["MEINS"] if r else ""
 
 
 # ---------------------------------------------------------------- actions
@@ -202,18 +950,151 @@ def _cause_of_action(conn, action_id: str) -> dict:
 
 # ---------------------------------------------------------------- MD04 drill-down
 
+def _material_usage(conn, matnr: str, werks: str = agent.PLANT) -> list[dict]:
+    """Explode the BOM upward and return every finished vehicle using a part."""
+    frontier = [(matnr, 1.0, [matnr])]
+    models: dict[str, dict] = {}
+    guard = 0
+    while frontier and guard < 500:
+        child, child_qty, path = frontier.pop(0)
+        guard += 1
+        parents = db.rows(conn, """SELECT m.MATNR AS PARENT, s.MENGE,
+                                      COALESCE(k.BMENG, 1) AS BMENG, a.MTART
+                               FROM MAST m JOIN STPO s ON s.STLNR=m.STLNR
+                               LEFT JOIN STKO k ON k.STLNR=m.STLNR AND k.STLAL=m.STLAL
+                               JOIN MARA a ON a.MATNR=m.MATNR
+                               WHERE m.WERKS=? AND s.IDNRK=?""", (werks, child))
+        for row in parents:
+            parent = row["PARENT"]
+            if parent in path:
+                continue
+            qty = child_qty * (row["MENGE"] or 0) / (row["BMENG"] or 1)
+            next_path = path + [parent]
+            if row["MTART"] == "FERT":
+                existing = models.get(parent)
+                if existing:
+                    existing["qty_per_vehicle"] += qty
+                    continue
+                customers = [r["NAME1"] for r in db.rows(conn, """SELECT DISTINCT n.NAME1
+                    FROM VBAP p JOIN VBAK v ON v.VBELN=p.VBELN
+                    JOIN KNA1 n ON n.KUNNR=v.KUNNR
+                    WHERE p.MATNR=? AND IFNULL(p.ABGRU,'')=''""", (parent,))]
+                demand = db.one(conn, """SELECT SUM(e.WMENG) AS Q FROM VBEP e
+                    JOIN VBAP p ON p.VBELN=e.VBELN AND p.POSNR=e.POSNR
+                    WHERE p.MATNR=? AND IFNULL(p.ABGRU,'')=''""", (parent,))
+                models[parent] = {
+                    "matnr": parent, "name": agent.maktx(conn, parent),
+                    "qty_per_vehicle": round(qty, 3),
+                    "via": [agent.maktx(conn, p) for p in next_path[1:-1]],
+                    "customers": customers,
+                    "weekly_build": round((demand["Q"] or 0) / 6, 1) if demand else 0,
+                }
+            else:
+                frontier.append((parent, qty, next_path))
+    return sorted(models.values(), key=lambda m: (-m["weekly_build"], m["matnr"]))
+
+
+def _demand_source(conn, element: dict, usage: list[dict]) -> tuple[str, list[dict]]:
+    """Explain which assembly/model creates one MD04 demand line."""
+    if element["DELKZ"] == "VC":
+        row = db.one(conn, "SELECT MATNR FROM VBAP WHERE VBELN=? AND POSNR=?",
+                     (element["DELNR"], element["DELPS"]))
+        if row:
+            models = [m for m in usage if m["matnr"] == row["MATNR"]]
+            return agent.maktx(conn, row["MATNR"]), models or usage
+    if element["DELKZ"] == "SB":
+        resb = db.one(conn, "SELECT BAUGR, AUFNR, PLNUM FROM RESB "
+                      "WHERE RSNUM=? AND RSPOS=?", (element["DELNR"], element["DELPS"]))
+        if resb:
+            assembly = resb.get("BAUGR") or ""
+            if not assembly and resb.get("AUFNR"):
+                parent = db.one(conn, "SELECT MATNR FROM AFPO WHERE AUFNR=?",
+                                (resb["AUFNR"],))
+                assembly = parent["MATNR"] if parent else ""
+            if not assembly and resb.get("PLNUM"):
+                parent = db.one(conn, "SELECT MATNR FROM PLAF WHERE PLNUM=?",
+                                (resb["PLNUM"],))
+                assembly = parent["MATNR"] if parent else ""
+            models = _material_usage(conn, assembly) if assembly else usage
+            return (f"{agent.maktx(conn, assembly)} ({assembly})" if assembly else
+                    "Dependent production demand", models or usage)
+    return "", []
+
+
+def _material_recommendations(conn, matnr: str, lead_time: dict | None) -> list[dict]:
+    """Unify the risk agent and supply planner into material-level AI actions."""
+    recs: list[dict] = []
+    for cause in agent.causes_state(conn):
+        if matnr not in cause["materials"] or cause["status"] in ("verified", "rejected"):
+            continue
+        action = cause.get("action")
+        recs.append({
+            "source": "risk_agent", "priority": cause["priority"],
+            "title": action["title"] if action else "Review uncovered material demand",
+            "reason": cause["reasoning"], "owner": cause["approver"],
+            "confidence": cause["confidence"],
+            "action_id": action["action_id"] if action else "",
+            "approval_required": bool(action),
+        })
+    supply_planner.ensure_table(conn)
+    for rec in supply_planner.state(conn)["recs"]:
+        if rec["matnr"] != matnr or rec["status"] != "open":
+            continue
+        verb = {"buy": "Buy", "transfer": "Transfer", "reduce": "Reduce"}[rec["rtype"]]
+        recs.append({
+            "source": "supply_planner", "priority": rec["priority"],
+            "title": f"{verb} {rec['qty']:,.0f} {rec['meins']}",
+            "reason": rec["rationale"], "owner": rec["approver"],
+            "confidence": rec["confidence"], "rec_id": rec["rec_id"],
+            "approval_required": True,
+        })
+    if lead_time and lead_time["status"] == "at_risk" and not any(
+            r["source"] == "risk_agent" and "lead time" in r["title"].lower() for r in recs):
+        recs.append({
+            "source": "lead_time_monitor", "priority": "P2",
+            "title": lead_time["recommendation"],
+            "reason": (f"{lead_time['supplier']} takes a median {lead_time['actual_days']:.0f} "
+                       f"days versus {lead_time['master_days']:.0f} days in SAP, based on "
+                       f"{lead_time['receipts']} receipts."),
+            "owner": "Master-data owner", "confidence": "HIGH",
+            "approval_required": True,
+        })
+    if not recs:
+        recs.append({
+            "source": "monitor", "priority": "P3",
+            "title": "No immediate inventory action",
+            "reason": "Projected stock remains covered inside the selected 60-day planning horizon.",
+            "owner": "Material planner", "confidence": "HIGH",
+            "approval_required": False,
+        })
+    order = {"P1": 0, "P2": 1, "P3": 2}
+    return sorted(recs, key=lambda r: order.get(r["priority"], 9))
+
+
+def _md04(conn, matnr: str, werks: str = "1000") -> dict:
+    kp = db.one(conn, "SELECT * FROM MDKP WHERE MATNR=? AND PLWRK=?", (matnr, werks))
+    if not kp:
+        raise ValueError(f"no MRP list for {matnr}/{werks}")
+    usage = _material_usage(conn, matnr, werks)
+    tb = db.rows(conn, "SELECT * FROM MDTB WHERE DTNUM=? ORDER BY DTPOS", (kp["DTNUM"],))
+    for row in tb:
+        row["DELKZ_TEXT"] = DELKZ_TEXT.get(row["DELKZ"], row["DELKZ"])
+        source, models = _demand_source(conn, row, usage)
+        row["DEMAND_SOURCE"] = source
+        row["MODELS"] = models
+    lead_time = _supplier_leadtime(conn, matnr, werks)
+    return {"header": kp, "maktx": agent.maktx(conn, matnr), "elements": tb,
+            "used_in_models": usage, "lead_time": lead_time,
+            "recommendations": _material_recommendations(conn, matnr, lead_time),
+            "available_horizons": [7, 30, 60]}
+
 @app.get("/api/md04/{matnr}")
 def md04(matnr: str, werks: str = "1000"):
     conn = conn_()
     try:
-        kp = db.one(conn, "SELECT * FROM MDKP WHERE MATNR=? AND PLWRK=?", (matnr, werks))
-        if not kp:
-            raise HTTPException(404, f"no MRP list for {matnr}/{werks}")
-        tb = db.rows(conn, "SELECT * FROM MDTB WHERE DTNUM=? ORDER BY DTPOS",
-                     (kp["DTNUM"],))
-        for r in tb:
-            r["DELKZ_TEXT"] = DELKZ_TEXT.get(r["DELKZ"], r["DELKZ"])
-        return {"header": kp, "maktx": agent.maktx(conn, matnr), "elements": tb}
+        return _md04(conn, matnr, werks)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
     finally:
         conn.close()
 
@@ -270,22 +1151,12 @@ def chat(body: ChatBody):
     text = body.text.strip().lower()
     conn = conn_()
     try:
-        cfg = agent.get_config(conn)
         if text in ("scan", "rescan", "run", "run scan", "check", "check now"):
             return {"reply": "On it - checking the whole supply plan now...",
                     "trigger_scan": True}
         if text.startswith("threshold"):
-            try:
-                val = float(text.split()[-1].replace(",", ""))
-            except ValueError:
-                return {"reply": "Usage: threshold 75000"}
-            conn.execute("INSERT OR REPLACE INTO ZCONFIG VALUES "
-                         "('max_auto_value_inr', ?)", (str(val),))
-            conn.commit()
-            agent.log(conn, "Planner", "config", detail=f"max_auto_value_inr={val}")
-            return {"reply": f"Done - I'll fix things worth up to Rs {val:,.0f} "
-                             f"without asking, starting from the next check.",
-                    "config_changed": True}
+            return {"reply": "This pilot is approval-only. A value threshold cannot "
+                             "authorize an SAP change; every action still needs its named approver."}
         if text.startswith("explain"):
             cid = text.split()[-1].upper()
             c = agent.public_cause(conn, cid)
@@ -294,16 +1165,15 @@ def chat(body: ChatBody):
             return {"reply": f"{c['title']}\n\n{c['reasoning']}"}
         if text in ("status", "state"):
             k = _kpis(conn)
-            return {"reply": f"Right now: {k['exceptions']} open alerts on "
-                             f"{k['materials']} materials, Rs "
-                             f"{k['revenue_at_risk']:,.0f} of orders at risk, "
-                             f"{k['pending']} fixes waiting for you, "
-                             f"{k['auto_executed']} fixed automatically."}
+            earliest = (db.from_dats(k["earliest_shortage"]).strftime("%d %b %Y")
+                        if k["earliest_shortage"] else "no projected shortage")
+            return {"reply": f"Right now: {k['p1_risks']} P1 production risks, "
+                             f"{k['vehicle_units_at_risk']:,.0f} distinct vehicle units exposed, "
+                             f"earliest shortage {earliest}, and {k['pending']} actions "
+                             f"waiting for approval. The pilot is approval-only."}
         return {"reply": "Here's what I understand: 'scan' - check the plan | "
                          "'status' - where things stand | 'explain RC01' - the full "
-                         "story behind an issue | 'threshold 75000' - how much I can "
-                         f"fix without asking (currently Rs "
-                         f"{cfg['max_auto_value_inr']:,.0f})."}
+                         "story behind an issue. Every proposed SAP change requires approval."}
     finally:
         conn.close()
 

@@ -1,8 +1,9 @@
 # Compass — SAP MRP Exception Agent (Design)
 
 Date: 2026-08-06
-Status: Approved-by-spec (built from the user's detailed request in an autonomous session; the
-request itself served as the requirements document).
+Status: Superseded for pilot governance by
+[`docs/automotive-material-risk-scope.md`](../../automotive-material-risk-scope.md). The current
+automotive SCM pilot is approval-only; this file is retained as the original design history.
 
 ## Purpose
 
@@ -12,10 +13,9 @@ A demo-grade but structurally faithful "inventory agent" for SAP MRP/PP:
    names, small row counts) with deliberately seeded root causes.
 2. An **agent** that scans MRP exceptions (MD04/MD06 style), traces pegging chains to root cause,
    groups exceptions per cause, ranks by business impact, and proposes one MRP action each.
-3. **Human-in-the-loop**: low-risk actions below a configurable value threshold auto-execute via
-   simulated BAPI calls that mutate the synthetic tables; everything else goes to an approval
-   queue (approve / edit qty & dates / reject with reason). Every action is logged with a
-   before-image and is reversible.
+3. **Human-in-the-loop**: every proposed SAP change goes to a named business approver, regardless
+   of value. Approvers can approve, edit quantity/date, or reject with a reason. Every executed
+   action is logged with a before-image and is reversible.
 4. **Agentic UI**: chat + workspace layout, real-time SSE narration, streamed per-card reasoning,
    live status chips (Monitoring / Diagnosing / Awaiting approval / Executing / Verified), and a
    post-MRP-run verification badge (re-runs the MRP logic on mutated tables to confirm the
@@ -82,13 +82,13 @@ revenue at risk (₹, qty-proportional NETWR within horizon) + line-stoppage ris
 start ≤7 days without coverage) + days late; causes ranked by score. One recommended action per
 cause with trade-offs: expedite PO (BAPI_PO_CHANGE), convert planned order → PR
 (BAPI_PLANNEDORDER_CONVERT), create STO (BAPI_PO_CREATE1, BSART=UB), fix parameter
-(BAPI_MATERIAL_SAVEDATA). Action value = qty × MBEW price; auto-execute iff enabled ∧ type in
-allowed list ∧ value ≤ threshold (default ₹50,000), else queue. Execute captures per-table
+(BAPI_MATERIAL_SAVEDATA). Action value = qty × MBEW price and is shown as decision context;
+every action is routed to approval. Execute captures per-table
 before-images (undo restores them); verification re-runs the engine for the material and checks
 the original exception signature cleared → Verified badge.
 
 ## Testing
 
 pytest: dataset integrity (referential spot checks), engine produces each seeded exception class
-on the known materials, diagnosis attributes the seeded causes correctly, grouping/dedup, value
-thresholds route auto vs queue, execute→verify clears, undo restores, reject requires reason.
+on the known materials, diagnosis attributes the seeded causes correctly, grouping/dedup,
+approval-only routing, role gates, execute→verify clears, undo restores, reject requires reason.

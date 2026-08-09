@@ -1,4 +1,4 @@
-"""Dataset integrity + MRP engine exception generation."""
+﻿"""Dataset integrity + MRP engine exception generation."""
 from backend import db, mrp_engine
 
 KEY_TABLES = ["MARA", "MAKT", "MARC", "MARD", "MBEW", "MAST", "STKO", "STPO",
@@ -40,7 +40,7 @@ def test_referential_integrity(readonly_conn):
 
 
 def test_marc_has_full_mrp_view(readonly_conn):
-    row = db.one(readonly_conn, "SELECT * FROM MARC WHERE MATNR='RM-WIRE-15'")
+    row = db.one(readonly_conn, "SELECT * FROM MARC WHERE MATNR='RM-CAST-BLK'")
     for field in ("DISMM", "DISPO", "DISLS", "EISBE", "MINBE", "PLIFZ", "WEBAZ",
                   "BESKZ", "SOBSL", "STRGR", "MTVFP"):
         assert field in row
@@ -49,31 +49,31 @@ def test_marc_has_full_mrp_view(readonly_conn):
 def test_seeded_root_causes_produce_expected_exceptions(readonly_conn):
     exc = _exceptions_by_material(readonly_conn)
     # RC1 late vendor POs (V003) -> reschedule in
-    for m in ("RM-RESIN-PA66", "RM-TAPE-PVC", "RM-GROMMET"):
+    for m in ("RM-DASH-MOLD", "RM-TRIM-DOOR", "RM-BUMPER-FR"):
         assert "10" in exc.get(m, set()), f"{m} missing exception 10"
     # RC3 lead-time contradiction -> overdue PO
-    for m in ("RM-WIRE-15", "RM-WIRE-25", "RM-SENS-TEMP", "RM-BRKT-STL"):
+    for m in ("RM-CAST-BLK", "RM-CAST-HEAD", "RM-SENS-O2", "RM-FORG-CRANK"):
         assert "07" in exc.get(m, set()), f"{m} missing exception 07"
     # RC5 overdue planned orders
-    for m in ("RM-CLIP-NYL", "RM-SLEEVE-6"):
+    for m in ("RM-CLAMP-HOSE", "RM-BELT-DRV"):
         assert exc.get(m, set()) & {"05", "06"}, f"{m} missing exception 05/06"
     # RC2 stale safety stocks -> phantom shortages / surplus
-    assert "96" in exc.get("RM-TERM-BR", set())
-    assert {"96", "20"} <= exc.get("RM-FUSE-10A", set())
-    assert {"96", "20"} <= exc.get("SA-RELAY-01", set())
+    assert "96" in exc.get("RM-FASTNR-M10", set())
+    assert {"96", "20"} <= exc.get("RM-FILTER-OIL", set())
+    assert {"96", "20"} <= exc.get("AG-BRAKE-SYS", set())
     # RC4 stock-elsewhere shortage
-    assert "10" in exc.get("RM-CONN-24P", set())
+    assert "10" in exc.get("RM-ECU-ENG", set())
 
 
 def test_clean_materials_have_no_exceptions(readonly_conn):
     exc = _exceptions_by_material(readonly_conn)
-    for m in ("FG-HARN-A1", "FG-ECU-M1", "SA-LOOM-01", "RM-CONN-12P", "RM-SCR-M4"):
+    for m in ("VH-SUV-TRX", "VH-EV-VOLTZ", "AG-ENG-D20", "RM-PISTON-D", "RM-BOLT-M8"):
         assert m not in exc, f"{m} unexpectedly has exceptions {exc.get(m)}"
 
 
 def test_running_balance_is_consistent(readonly_conn):
     rows = db.rows(readonly_conn, """SELECT * FROM MDTB WHERE DTNUM =
-        (SELECT DTNUM FROM MDKP WHERE MATNR='RM-TAPE-PVC') ORDER BY DTPOS""")
+        (SELECT DTNUM FROM MDKP WHERE MATNR='RM-TRIM-DOOR') ORDER BY DTPOS""")
     bal = 0.0
     for r in rows:
         bal += r["MNG01"]
@@ -82,7 +82,7 @@ def test_running_balance_is_consistent(readonly_conn):
 
 
 def test_pegging_covers_demands_for_clean_material(readonly_conn):
-    res = mrp_engine.run_material(readonly_conn, "RM-CONN-12P", "1000")
+    res = mrp_engine.run_material(readonly_conn, "RM-PISTON-D", "1000")
     assert res["demands"], "expected dependent demand"
     assert all(d["shortfall"] <= 1e-6 for d in res["demands"])
 

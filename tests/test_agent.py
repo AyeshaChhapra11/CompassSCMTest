@@ -1,4 +1,4 @@
-"""Agent diagnosis, grouping, impact ranking, HITL lifecycle, undo, thresholds."""
+﻿"""Agent diagnosis, grouping, impact ranking, HITL lifecycle, undo, thresholds."""
 import json
 
 from backend import agent, db
@@ -16,12 +16,12 @@ def cause_of(causes, ctype):
 def test_scan_diagnoses_and_groups(fresh_conn):
     _events, causes, queue = run_scan(fresh_conn)
     late = cause_of(causes, "late_vendor_po")
-    assert sorted(late["materials"]) == ["RM-GROMMET", "RM-RESIN-PA66", "RM-TAPE-PVC"]
+    assert sorted(late["materials"]) == ["RM-BUMPER-FR", "RM-DASH-MOLD", "RM-TRIM-DOOR"]
     assert len({e["delnr"] for e in late["exceptions"]}) == 3  # 3 POs, one cause
     lead = cause_of(causes, "leadtime_mismatch")
-    assert sorted(lead["materials"]) == ["RM-BRKT-STL", "RM-SENS-TEMP",
-                                         "RM-WIRE-15", "RM-WIRE-25"]
-    assert cause_of(causes, "stock_elsewhere")["materials"] == ["RM-CONN-24P"]
+    assert sorted(lead["materials"]) == ["RM-CAST-BLK", "RM-CAST-HEAD",
+                                         "RM-FORG-CRANK", "RM-SENS-O2"]
+    assert cause_of(causes, "stock_elsewhere")["materials"] == ["RM-ECU-ENG"]
 
 
 def test_impact_ranking_and_pegging(fresh_conn):
@@ -37,22 +37,16 @@ def test_impact_ranking_and_pegging(fresh_conn):
     assert sto["revenue_at_risk"] > 0
 
 
-def test_auto_execute_within_threshold_and_verified(fresh_conn):
+def test_approval_only_pilot_never_auto_executes(fresh_conn):
     _e, causes, queue = run_scan(fresh_conn)
     autos = db.rows(fresh_conn, "SELECT * FROM ZACTION WHERE STATUS='auto_executed'")
-    assert {a["ACTION_TYPE"] for a in autos} == {"convert_planned_to_pr"}
-    assert all(a["VERIFIED"] == "VERIFIED" for a in autos)
-    assert all(a["VALUE_INR"] <= 50000 for a in autos)
-    # conversions actually mutated the tables: PLAF gone, EBAN created
-    for a in autos:
-        op = json.loads(a["PARAMS"])[0]
-        assert db.one(fresh_conn, "SELECT 1 AS X FROM PLAF WHERE PLNUM=?",
-                      (op["plnum"],)) is None
-        assert db.one(fresh_conn, "SELECT 1 AS X FROM EBAN WHERE BANFN=?",
-                      (op["banfn"],)) is not None
-    # everything above threshold / not allowed waits for a human
+    assert autos == []
+    assert agent.get_config(fresh_conn)["governance_mode"] == "approval_only"
+    # Value is context, never execution authority: even the former low-value
+    # planned-order conversions wait for a named material planner.
     assert {a["type"] for a in queue} >= {"expedite_po", "create_sto",
-                                          "fix_leadtime", "fix_safety_stock"}
+                                          "fix_leadtime", "fix_safety_stock",
+                                          "convert_planned_to_pr"}
 
 
 def test_approve_executes_verifies_and_logs(fresh_conn):
@@ -103,7 +97,7 @@ def test_undo_restores_before_image(fresh_conn):
     m = fix["ops"][0]["matnr"]
     before = db.one(fresh_conn, "SELECT EISBE FROM MARC WHERE MATNR=? AND WERKS='1000'",
                     (m,))["EISBE"]
-    agent.approve_action(fresh_conn, fix["action_id"], "Planner")
+    agent.approve_action(fresh_conn, fix["action_id"], "Master-data owner")
     changed = db.one(fresh_conn, "SELECT EISBE FROM MARC WHERE MATNR=? AND WERKS='1000'",
                      (m,))["EISBE"]
     assert changed != before
@@ -129,6 +123,37 @@ def test_verification_reruns_mrp_on_mutated_tables(fresh_conn):
     assert not (ebelns & post), "exception 10 should be cleared after expedite"
 
 
+def test_blocked_stock_diagnosed_and_release_verifies(fresh_conn):
+    """quality_hold scenario: shortage while a lot sits in blocked stock ->
+    the agent proposes releasing it (movement 343) instead of buying/moving."""
+    _e, causes, queue = run_scan(fresh_conn)
+    blocked = cause_of(causes, "blocked_stock")
+    assert blocked["materials"] == ["RM-SEAT-FAB"]
+    assert "quality hold" in blocked["title"]
+    act = blocked["action"]
+    assert act and act["type"] == "release_blocked"
+    before = db.one(fresh_conn, "SELECT LABST, SPEME FROM MARD "
+                                "WHERE MATNR='RM-SEAT-FAB' AND WERKS='1000'")
+    try:
+        agent.approve_action(fresh_conn, act["action_id"], "Planner")
+        assert False, "quality stock cannot be released by a material planner"
+    except ValueError as e:
+        assert "Quality" in str(e)
+    v = agent.approve_action(fresh_conn, act["action_id"], "Quality team")
+    assert v["verified"] is True
+    after = db.one(fresh_conn, "SELECT LABST, SPEME FROM MARD "
+                               "WHERE MATNR='RM-SEAT-FAB' AND WERKS='1000'")
+    qty = act["ops"][0]["qty"]
+    assert after["LABST"] == before["LABST"] + qty
+    assert after["SPEME"] == before["SPEME"] - qty
+    # undo restores the stock split exactly
+    agent.undo_action(fresh_conn, act["action_id"], "Planner")
+    restored = db.one(fresh_conn, "SELECT LABST, SPEME FROM MARD "
+                                  "WHERE MATNR='RM-SEAT-FAB' AND WERKS='1000'")
+    assert restored["LABST"] == before["LABST"]
+    assert restored["SPEME"] == before["SPEME"]
+
+
 def test_threshold_zero_stops_auto_execution(fresh_conn):
     fresh_conn.execute(
         "INSERT OR REPLACE INTO ZCONFIG VALUES ('max_auto_value_inr', '0')")
@@ -138,3 +163,19 @@ def test_threshold_zero_stops_auto_execution(fresh_conn):
     assert autos == []
     pend = db.rows(fresh_conn, "SELECT * FROM ZACTION WHERE STATUS='pending_approval'")
     assert any(a["ACTION_TYPE"] == "convert_planned_to_pr" for a in pend)
+
+
+def test_causes_have_fixed_queue_priority_and_decision_evidence(fresh_conn):
+    _e, causes, _q = run_scan(fresh_conn)
+    assert {c["decision_queue"] for c in causes} <= {
+        "protect_production", "stabilize_inbound", "release_cash"}
+    assert {c["priority"] for c in causes} <= {"P1", "P2", "P3"}
+    assert any(c["priority"] == "P1" for c in causes)
+    assert any(c["decision_queue"] == "release_cash" for c in causes)
+    for c in causes:
+        assert c["confidence"] in ("HIGH", "MEDIUM", "LOW")
+        assert c["data_as_of"]
+        assert c["evidence"]
+        if c["action"]:
+            assert c["action"]["approval_required"] is True
+            assert c["approver"] == c["action"]["approver"]

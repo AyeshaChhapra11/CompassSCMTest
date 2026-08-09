@@ -1,7 +1,10 @@
-"""The inventory agent: diagnoses MRP exceptions to root causes, groups them,
-ranks by business impact, proposes one MRP action per cause, auto-executes
-low-risk actions within configured thresholds via simulated BAPI calls, and
-verifies fixes by re-running the MRP engine on the mutated tables.
+"""Automotive material-risk agent.
+
+The agent augments SAP MRP: it diagnoses purchased-production-material
+exceptions, traces them to vehicle production, places each decision in one of
+three fixed queues, and proposes governed corrective actions.  Pilot mode is
+approval-only; every write has a named business owner and is verified by a
+fresh MRP run.
 
 All state lives in Z-tables (ZCAUSE / ZACTION / ZLOG / ZCONFIG) so every
 action is traceable and reversible (before-images in ZACTION.BEFORE_IMAGE).
@@ -16,7 +19,7 @@ from datetime import date, datetime, timedelta
 from . import db, mrp_engine
 
 PLANT = "1000"
-PLANT_NAME = {"1000": "Pune", "1100": "Chakan"}
+PLANT_NAME = {"1000": "Chakan", "1100": "Nashik"}
 
 ACTION_META = {
     "expedite_po":          ("BAPI_PO_CHANGE", "medium"),
@@ -24,6 +27,16 @@ ACTION_META = {
     "create_sto":           ("BAPI_PO_CREATE1 (UB)", "medium"),
     "convert_planned_to_pr":("BAPI_PLANNEDORDER_CONVERT", "low"),
     "fix_safety_stock":     ("BAPI_MATERIAL_SAVEDATA + cancel surplus", "low"),
+    "release_blocked":      ("BAPI_GOODSMVT_CREATE (mvmt 343)", "medium"),
+}
+
+ACTION_APPROVER = {
+    "expedite_po": "Operational buyer",
+    "fix_leadtime": "Master-data owner",
+    "create_sto": "Material planner",
+    "convert_planned_to_pr": "Material planner",
+    "fix_safety_stock": "Master-data owner",
+    "release_blocked": "Quality team",
 }
 
 
@@ -33,8 +46,11 @@ def now_ts() -> str:
 
 def get_config(conn) -> dict:
     cfg = {r["PARAM"]: r["VALUE"] for r in db.rows(conn, "SELECT * FROM ZCONFIG")}
+    governance_mode = cfg.get("governance_mode", "approval_only")
     return {
-        "auto_execute_enabled": cfg.get("auto_execute_enabled", "true") == "true",
+        "governance_mode": governance_mode,
+        "auto_execute_enabled": (governance_mode != "approval_only" and
+                                 cfg.get("auto_execute_enabled", "false") == "true"),
         "max_auto_value_inr": float(cfg.get("max_auto_value_inr", "50000")),
         "auto_allowed_types": [t for t in cfg.get("auto_allowed_types", "").split(",") if t],
         "planner_name": cfg.get("planner_name", "Planner"),
@@ -116,9 +132,10 @@ def trace_to_sales(conn, results: dict, matnr: str, werks: str,
                     "matnr": vbap["MATNR"], "kunnr": dem.get("kunnr", ""),
                     "customer": customer_name(conn, dem.get("kunnr", "")),
                     "qty": 0.0, "netpr": vbap["NETPR"] or 0, "value": 0.0,
-                    "edatu": dem["date"]})
+                    "kwmeng": vbap["KWMENG"] or 0, "edatu": dem["date"]})
                 add = min(aff_qty, dem["qty"])
-                s["qty"] += add
+                # at-risk quantity can never exceed the ordered quantity
+                s["qty"] = min(s["qty"] + add, s["kwmeng"] or s["qty"] + add)
                 s["value"] = round(s["qty"] * s["netpr"], 2)
             continue
         if dem["delkz"] != "SB":
@@ -163,8 +180,9 @@ def trace_to_sales(conn, results: dict, matnr: str, werks: str,
                     "matnr": vbap["MATNR"], "kunnr": vbak["KUNNR"] if vbak else "",
                     "customer": customer_name(conn, vbak["KUNNR"]) if vbak else "",
                     "qty": 0.0, "netpr": vbap["NETPR"] or 0, "value": 0.0,
-                    "edatu": dem["date"]})
-                s["qty"] += parent_aff
+                    "kwmeng": vbap["KWMENG"] or 0, "edatu": dem["date"]})
+                s["qty"] = min(s["qty"] + parent_aff,
+                               s["kwmeng"] or s["qty"] + parent_aff)
                 s["value"] = round(s["qty"] * s["netpr"], 2)
             continue
         # follow the parent material's own pegging: which demands does this order serve?
@@ -241,6 +259,15 @@ def diagnose(conn, results: dict, today: date | None = None) -> list[dict]:
                 c["facts"][matnr] = {"res": res, "other_plant": other["WERKS"],
                                      "other_qty": other["LABST"],
                                      "blocked": blocked["SPEME"] if blocked else 0,
+                                     "marc": marc}
+                continue
+            # no sister-plant stock — but a lot stuck on quality hold here
+            # could cover the gap until the (late) supplier delivery lands
+            if blocked and (blocked["SPEME"] or 0) >= weekly:
+                c = cause(("blocked", matnr), ctype="blocked_stock")
+                c["exceptions"] += excs
+                c["materials"].append(matnr)
+                c["facts"][matnr] = {"res": res, "blocked": blocked["SPEME"],
                                      "marc": marc}
                 continue
 
@@ -333,7 +360,9 @@ def _enrich(conn, results: dict, c: dict, today: date) -> dict:
         for s in tr["sales"]:
             k = f"{s['vbeln']}/{s['posnr']}"
             if k in sales:
-                sales[k]["qty"] += s["qty"]
+                cap = sales[k].get("kwmeng") or 0
+                merged = sales[k]["qty"] + s["qty"]
+                sales[k]["qty"] = min(merged, cap) if cap else merged
                 sales[k]["value"] = round(sales[k]["qty"] * sales[k]["netpr"], 2)
             else:
                 sales[k] = dict(s)
@@ -389,6 +418,8 @@ def _title(conn, c: dict) -> str:
                 f"{PLANT_NAME.get(f['other_plant'], f['other_plant'])} holds stock")
     if c["ctype"] == "overdue_planned_order":
         return f"A supply plan for {first} was never sent to purchasing"
+    if c["ctype"] == "blocked_stock":
+        return f"{first} is stuck on quality hold while the line runs short"
     if c["ctype"] == "stale_safety_stock":
         return f"Safety stock for {first} is set far too high"
     if c["ctype"] == "overdue_po":
@@ -434,6 +465,16 @@ def _reasoning(conn, c: dict, today: date) -> str:
                          f"stock here (a quality hold that was never released).")
         lines.append("The supplier's next delivery lands too late to protect "
                      "production - moving stock between our own plants is faster.")
+    elif t == "blocked_stock":
+        m = c["materials"][0]
+        f = c["facts"][m]
+        lines.append(f"{maktx(conn, m)} ({m}) is running out, but {f['blocked']:.0f} "
+                     f"units are sitting in blocked stock right here in the plant - "
+                     f"a goods-receipt lot that went on quality hold and was never "
+                     f"dispositioned.")
+        lines.append("The next supplier delivery lands too late to protect "
+                     "production. Releasing the held lot (after a quality sign-off) "
+                     "covers the gap immediately, at zero freight cost.")
     elif t == "overdue_planned_order":
         m = c["materials"][0]
         for e in c["exceptions"]:
@@ -558,6 +599,26 @@ def build_action(conn, results: dict, c: dict, today: date) -> dict | None:
                      "here would be cheaper but needs a quality sign-off, which is "
                      "slower.")
 
+    elif t == "blocked_stock":
+        m = c["materials"][0]
+        f = c["facts"][m]
+        res = f["res"]
+        vendor_eindt = max((r["date"] for r in res["receipts"]), default=db.dats(today))
+        need = sum(d["qty"] for d in res["demands"] if d["date"] <= vendor_eindt)
+        qty = max(0.0, need - res["stock"] + 0.5 * res["weekly_demand"])
+        qty = min(float(int(qty + 1)), f["blocked"])
+        ops.append({"bapi": "BAPI_GOODSMVT_CREATE", "op": "release_blocked",
+                    "matnr": m, "werks": PLANT, "qty": qty})
+        value = qty * price_of(conn, m)
+        for e in c["exceptions"]:
+            claimed.append({"matnr": m, "ausnr": e["AUSNR"], "delnr": e["DELNR"]})
+        title = (f"Release {qty:.0f} units of {maktx(conn, m)} from quality hold "
+                 f"(movement 343)")
+        tradeoffs = ("+ Instant and free - the stock is already in the building, "
+                     "no supplier or freight involved. - Needs the quality team's "
+                     "sign-off first; only right if the hold was procedural (a "
+                     "missing certificate, not an actual defect).")
+
     elif t == "overdue_planned_order":
         m = c["materials"][0]
         marc = c["facts"][m]["marc"]
@@ -587,11 +648,13 @@ def build_action(conn, results: dict, c: dict, today: date) -> dict | None:
                     "old": {"EISBE": f["marc"].get("EISBE")}})
         for e in c["exceptions"]:
             claimed.append({"matnr": m, "ausnr": e["AUSNR"], "delnr": e["DELNR"]})
-        # cancel surplus receipts whose removal keeps min balance >= new EISBE
+        # cancel surplus receipts whose removal keeps min balance >= new EISBE;
+        # cancel at schedule-line level so sibling deliveries survive
         for rec in _safe_cancellations(res, new_eisbe):
             if rec["delkz"] in ("BE", "U1"):
-                ops.append({"bapi": "BAPI_PO_CHANGE", "op": "delete_item",
-                            "ebeln": rec["delnr"], "ebelp": rec["delps"]})
+                ops.append({"bapi": "BAPI_PO_CHANGE", "op": "delete_schedule_line",
+                            "ebeln": rec["delnr"], "ebelp": rec["delps"],
+                            "etenr": rec.get("delet", "")})
             elif rec["delkz"] == "PA":
                 ops.append({"bapi": "BAPI_PLANNEDORDER_DELETE", "op": "delete_plaf",
                             "plnum": rec["delnr"]})
@@ -615,7 +678,8 @@ def _action_type(ctype: str) -> str:
     return {"late_vendor_po": "expedite_po", "overdue_po": "expedite_po",
             "leadtime_mismatch": "fix_leadtime", "stock_elsewhere": "create_sto",
             "overdue_planned_order": "convert_planned_to_pr",
-            "stale_safety_stock": "fix_safety_stock"}[ctype]
+            "stale_safety_stock": "fix_safety_stock",
+            "blocked_stock": "release_blocked"}[ctype]
 
 
 def _po_price(conn, ebeln: str, ebelp: str) -> float:
@@ -632,7 +696,9 @@ def _safe_cancellations(res: dict, new_eisbe: float) -> list[dict]:
                     mrp_engine.element_key(r))]
     keep_out: list[dict] = []
     removed: set[str] = set()
-    for rec in sorted(unpegged, key=lambda r: r["date"], reverse=True):
+    # biggest first: a small free schedule line must not lock out cancelling
+    # the actual surplus document
+    for rec in sorted(unpegged, key=lambda r: (-r["qty"], r["date"])):
         trial = removed | {mrp_engine.element_key(rec)}
         bal = res["stock"]
         ok = True
@@ -672,6 +738,11 @@ def apply_op(conn, op: dict, today: date) -> list[dict]:
                                  (op["ebeln"], op["ebelp"])))
         conn.execute("UPDATE EKPO SET LOEKZ='L' WHERE EBELN=? AND EBELP=?",
                      (op["ebeln"], op["ebelp"]))
+    elif b == "BAPI_PO_CHANGE" and op["op"] == "delete_schedule_line":
+        snaps.append(db.snapshot(conn, "EKET", "EBELN=? AND EBELP=? AND ETENR=?",
+                                 (op["ebeln"], op["ebelp"], op["etenr"])))
+        conn.execute("DELETE FROM EKET WHERE EBELN=? AND EBELP=? AND ETENR=?",
+                     (op["ebeln"], op["ebelp"], op["etenr"]))
     elif b == "BAPI_PLANNEDORDER_DELETE":
         snaps.append(db.snapshot(conn, "PLAF", "PLNUM=?", (op["plnum"],)))
         snaps.append(db.snapshot(conn, "RESB", "PLNUM=?", (op["plnum"],)))
@@ -690,7 +761,7 @@ def apply_op(conn, op: dict, today: date) -> list[dict]:
             "BSART": "NB", "ESTKZ": "B", "STATU": "N", "LOEKZ": "", "PSTYP": "0",
             "KNTTP": "", "AFNAM": "MRP-AGENT", "BEDNR": op["plnum"], "PREIS": 0})
         op["banfn"] = banfn
-    elif b == "BAPI_PO_CREATE1":
+    elif b == "BAPI_PO_CREATE1" and op["op"] == "create_sto":
         ebeln = _next_sto_ebeln(conn)
         snaps.append(db.snapshot(conn, "EKKO", "EBELN=?", (ebeln,)))
         snaps.append(db.snapshot(conn, "EKPO", "EBELN=?", (ebeln,)))
@@ -713,6 +784,36 @@ def apply_op(conn, op: dict, today: date) -> list[dict]:
                                  "MENGE": op["qty"], "WEMNG": 0, "BANFN": "",
                                  "BNFPO": ""})
         op["ebeln"] = ebeln
+    elif b == "BAPI_PO_CREATE1" and op["op"] == "create_po":
+        ebeln = _next_nb_ebeln(conn)
+        snaps.append(db.snapshot(conn, "EKKO", "EBELN=?", (ebeln,)))
+        snaps.append(db.snapshot(conn, "EKPO", "EBELN=?", (ebeln,)))
+        snaps.append(db.snapshot(conn, "EKET", "EBELN=?", (ebeln,)))
+        db.insert(conn, "EKKO", {"EBELN": ebeln, "BUKRS": "1000", "BSTYP": "F",
+                                 "BSART": "NB", "LIFNR": op["lifnr"], "RESWK": "",
+                                 "EKORG": "1000", "EKGRP": "001", "WAERS": "INR",
+                                 "BEDAT": db.dats(today), "AEDAT": db.dats(today),
+                                 "ERNAM": "SUPPLY-PLANNER", "ZTERM": "", "STATU": "",
+                                 "FRGKE": "R"})
+        db.insert(conn, "EKPO", {"EBELN": ebeln, "EBELP": "00010",
+                                 "MATNR": op["matnr"], "WERKS": op.get("werks", PLANT),
+                                 "LGORT": "0001", "MENGE": op["qty"], "MEINS": "ST",
+                                 "NETPR": op.get("netpr", 0), "PEINH": 1,
+                                 "NETWR": round(op["qty"] * (op.get("netpr") or 0), 2),
+                                 "ELIKZ": "", "LOEKZ": "", "PSTYP": "0", "KNTTP": "",
+                                 "MATKL": "RO", "PLIFZ": op.get("plifz", 0)})
+        db.insert(conn, "EKET", {"EBELN": ebeln, "EBELP": "00010", "ETENR": "0001",
+                                 "EINDT": op["eindt"], "SLFDT": op["eindt"],
+                                 "MENGE": op["qty"], "WEMNG": 0, "BANFN": "",
+                                 "BNFPO": ""})
+        op["ebeln"] = ebeln
+    elif b == "BAPI_GOODSMVT_CREATE" and op["op"] == "release_blocked":
+        # movement 343: blocked stock -> unrestricted use
+        snaps.append(db.snapshot(conn, "MARD", "MATNR=? AND WERKS=?",
+                                 (op["matnr"], op["werks"])))
+        conn.execute("UPDATE MARD SET LABST = LABST + ?, SPEME = MAX(0, SPEME - ?) "
+                     "WHERE MATNR=? AND WERKS=? AND SPEME > 0",
+                     (op["qty"], op["qty"], op["matnr"], op["werks"]))
     elif b == "BAPI_MATERIAL_SAVEDATA":
         snaps.append(db.snapshot(conn, "MARC", "MATNR=? AND WERKS=?",
                                  (op["matnr"], op["werks"])))
@@ -732,6 +833,11 @@ def _next_banfn(conn) -> str:
 def _next_sto_ebeln(conn) -> str:
     r = db.one(conn, "SELECT MAX(EBELN) AS M FROM EKKO WHERE BSART='UB'")
     return str(int(r["M"]) + 1) if r and r["M"] else "4700000001"
+
+
+def _next_nb_ebeln(conn) -> str:
+    r = db.one(conn, "SELECT MAX(EBELN) AS M FROM EKKO WHERE BSART='NB'")
+    return str(int(r["M"]) + 1) if r and r["M"] else "4500000001"
 
 
 # ==========================================================================
@@ -795,6 +901,16 @@ def approve_action(conn, action_id: str, actor: str, edited_ops: list | None = N
         raise ValueError(f"unknown action {action_id}")
     if a["STATUS"] != "pending_approval":
         raise ValueError(f"action {action_id} is {a['STATUS']}")
+    # Segregation of duties for the two decisions that can silently create
+    # quality or planning risk.  Other actions retain the demo's flexible
+    # planner/buyer approval while still exposing their named owner in the UI.
+    actor_l = actor.lower()
+    if a["ACTION_TYPE"] == "release_blocked" and not any(
+            token in actor_l for token in ("quality", "qa")):
+        raise ValueError("blocked stock requires Quality-team approval")
+    if a["ACTION_TYPE"] in ("fix_leadtime", "fix_safety_stock") and not any(
+            token in actor_l for token in ("master", "data owner")):
+        raise ValueError("planning-parameter changes require Master-data-owner approval")
     if edited_ops is not None:
         conn.execute("UPDATE ZACTION SET PARAMS=?, EDITED='X', UPDATED_AT=? "
                      "WHERE ACTION_ID=?",
@@ -867,7 +983,17 @@ def scan(conn: sqlite3.Connection, today: date | None = None):
     conn.execute("DELETE FROM ZACTION WHERE STATUS IN ('proposed','pending_approval')")
     conn.commit()
 
+    # ids must continue past the kept history: action inserts collide otherwise,
+    # and a reused cause id would inherit an old scan's action in the UI
+    r = db.one(conn, "SELECT MAX(CAST(SUBSTR(ACTION_ID, 2) AS INTEGER)) AS M FROM ZACTION")
+    next_action_no = (r["M"] or 0) + 1
+    r = db.one(conn, "SELECT VALUE FROM ZCONFIG WHERE PARAM='next_cause_no'")
+    next_cause_no = int(r["VALUE"]) if r else 1
+
     causes = diagnose(conn, results, today)
+    conn.execute("INSERT OR REPLACE INTO ZCONFIG VALUES ('next_cause_no', ?)",
+                 (str(next_cause_no + len(causes)),))
+    conn.commit()
     actionable = [c for c in causes if c["ctype"] != "review"]
     yield {"type": "narration",
            "text": f"Traced every alert back to its source - the {len(excs)} alerts "
@@ -876,7 +1002,7 @@ def scan(conn: sqlite3.Connection, today: date | None = None):
 
     queue_n = auto_n = 0
     for i, c in enumerate(causes, start=1):
-        cause_id = f"RC{i:02d}"
+        cause_id = f"RC{next_cause_no + i - 1:02d}"
         c["cause_id"] = cause_id
         action = build_action(conn, results, c, today) if c["ctype"] != "review" else None
         claimed = action["claimed"] if action else \
@@ -907,7 +1033,8 @@ def scan(conn: sqlite3.Connection, today: date | None = None):
             yield {"type": "card", "cause": public_cause(conn, cause_id)}
             continue
 
-        action_id = f"A{i:03d}"
+        action_id = f"A{next_action_no:03d}"
+        next_action_no += 1
         atype = action["ctype_action"]
         bapi, risk = ACTION_META[atype]
         auto_ok = (cfg["auto_execute_enabled"] and atype in cfg["auto_allowed_types"]
@@ -950,8 +1077,11 @@ def scan(conn: sqlite3.Connection, today: date | None = None):
 
     yield {"type": "status", "status": "Awaiting approval" if queue_n else "Monitoring"}
     yield {"type": "narration",
-           "text": f"Done: {len(causes)} root cause(s) - {auto_n} fixed and verified "
-                   f"automatically, {queue_n} waiting for your say-so."}
+           "text": (f"Done: {len(causes)} root cause(s) - {auto_n} fixed and verified "
+                    f"automatically, {queue_n} waiting for your say-so."
+                    if auto_n else
+                    f"Done: {len(causes)} root cause(s), {queue_n} action(s) ready for "
+                    "approval. No SAP changes were executed automatically.")}
     yield {"type": "done", "summary": {"exceptions": len(excs), "causes": len(causes),
                                        "auto": auto_n, "queued": queue_n}}
 
@@ -964,7 +1094,9 @@ def public_cause(conn, cause_id: str) -> dict:
     c = db.one(conn, "SELECT * FROM ZCAUSE WHERE CAUSE_ID=?", (cause_id,))
     if not c:
         return {}
-    a = db.one(conn, "SELECT * FROM ZACTION WHERE CAUSE_ID=?", (cause_id,))
+    a = db.one(conn, "SELECT * FROM ZACTION WHERE CAUSE_ID=? "
+                     "ORDER BY ACTION_ID DESC", (cause_id,))
+    decision = _decision_context(conn, dict(c), dict(a) if a else None)
     return {
         "cause_id": c["CAUSE_ID"], "ctype": c["CAUSE_TYPE"], "title": c["TITLE"],
         "reasoning": c["REASONING"], "materials": json.loads(c["MATERIALS"]),
@@ -975,7 +1107,95 @@ def public_cause(conn, cause_id: str) -> dict:
         "oems": json.loads(c["OEMS_AFFECTED"] or "[]"),
         "stoppage_risk": c["STOPPAGE_RISK"], "days_late": c["DAYS_LATE"],
         "impact_score": c["IMPACT_SCORE"], "status": c["STATUS"],
+        **decision,
         "action": public_action(a) if a else None,
+    }
+
+
+def _decision_context(conn, c: dict, action: dict | None) -> dict:
+    """Planner-facing fields derived from persisted evidence, not an opaque score."""
+    exceptions = json.loads(c.get("EXCEPTIONS") or "[]")
+    pegging = json.loads(c.get("PEGGING") or "{}")
+    materials = json.loads(c.get("MATERIALS") or "[]")
+    numbers = {e.get("ausnr") for e in exceptions}
+    ctype = c.get("CAUSE_TYPE") or "review"
+
+    if ctype == "stale_safety_stock" or numbers and numbers <= {"15", "20", "25"}:
+        decision_queue = "release_cash"
+    elif (c.get("STOPPAGE_RISK") == "HIGH" or ctype in
+          ("stock_elsewhere", "blocked_stock") or numbers & {"26", "40"}):
+        decision_queue = "protect_production"
+    else:
+        decision_queue = "stabilize_inbound"
+
+    risk_dates: list[date] = []
+    shortage_qty = 0.0
+    for matnr in materials:
+        kp = db.one(conn, "SELECT DTNUM, BERW1 FROM MDKP WHERE MATNR=? AND PLWRK=?",
+                    (matnr, PLANT))
+        if not kp:
+            continue
+        shortage_qty += max(0.0, -(kp.get("BERW1") or 0))
+        for row in db.rows(conn, "SELECT AUSNR, DAT00, DAT01 FROM MDTB WHERE DTNUM=? "
+                           "AND AUSNR != ''", (kp["DTNUM"],)):
+            if numbers and row["AUSNR"] not in numbers:
+                continue
+            ds = row["DAT01"] if row["AUSNR"] == "10" and row["DAT01"] else row["DAT00"]
+            if ds:
+                risk_dates.append(db.from_dats(ds))
+    earliest = min(risk_dates) if risk_dates else None
+    days_to_risk = max(0, (earliest - date.today()).days) if earliest else None
+
+    if decision_queue == "release_cash":
+        priority = "P3"
+        priority_reason = "Avoidable inventory or committed supply"
+    elif (decision_queue == "protect_production" and
+          (c.get("STOPPAGE_RISK") == "HIGH" or
+           (days_to_risk is not None and days_to_risk <= 7))):
+        priority = "P1"
+        priority_reason = "Production exposure within 7 days"
+    elif (decision_queue == "protect_production" or
+          c.get("STOPPAGE_RISK") == "MEDIUM" or
+          (decision_queue == "stabilize_inbound" and
+           days_to_risk is not None and days_to_risk <= 21)):
+        priority = "P2"
+        priority_reason = ("Material exposure within 21 days" if days_to_risk is not None
+                           and days_to_risk <= 21 else "Inbound plan requires intervention")
+    else:
+        priority = "P3"
+        priority_reason = "Planning-horizon exception"
+
+    sales: dict[str, dict] = {}
+    for s in pegging.get("sales", []):
+        key = f"{s.get('vbeln')}/{s.get('posnr')}"
+        if key not in sales or (s.get("qty") or 0) > (sales[key].get("qty") or 0):
+            sales[key] = s
+    units = round(sum(s.get("qty") or 0 for s in sales.values()), 1)
+    production_orders = {o.get("nr") for o in pegging.get("orders_hit", [])
+                         if o.get("kind") == "FE" and o.get("nr")}
+    doc_count = len({e.get("delnr") for e in exceptions if e.get("delnr")})
+    evidence = [f"{len(exceptions)} SAP MRP exception(s)"]
+    if doc_count:
+        evidence.append(f"{doc_count} linked supply document(s)")
+    if pegging.get("hops"):
+        evidence.append(f"{len(pegging['hops'])} BOM/pegging chain(s)")
+    confidence = "LOW" if ctype == "review" else "MEDIUM" if ctype == "blocked_stock" else "HIGH"
+    as_of = db.one(conn, "SELECT MAX(DSDAT) AS D FROM MDKP WHERE PLWRK=?", (PLANT,))
+    action_type = action.get("ACTION_TYPE") if action else ""
+    return {
+        "decision_queue": decision_queue,
+        "priority": priority,
+        "priority_reason": priority_reason,
+        "earliest_risk_date": db.dats(earliest) if earliest else "",
+        "days_to_risk": days_to_risk,
+        "shortage_qty": round(shortage_qty, 1),
+        "production_orders_at_risk": len(production_orders),
+        "vehicle_units_at_risk": units,
+        "confidence": confidence,
+        "evidence": evidence,
+        "data_as_of": as_of["D"] if as_of else "",
+        "approver": ACTION_APPROVER.get(action_type, "Material planner"),
+        "approval_required": bool(action),
     }
 
 
@@ -992,6 +1212,8 @@ def public_action(a) -> dict:
         "reject_reason": a["REJECT_REASON"], "edited": a["EDITED"] == "X",
         "verified": a["VERIFIED"], "verify_note": a["VERIFY_NOTE"],
         "actor": a["ACTOR"], "executed_at": a["EXECUTED_AT"],
+        "approver": ACTION_APPROVER.get(a["ACTION_TYPE"], "Material planner"),
+        "approval_required": True,
     }
 
 
