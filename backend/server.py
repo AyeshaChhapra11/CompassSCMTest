@@ -38,11 +38,13 @@ def bootstrap():
     try:
         inventory_state = _inventory(conn)
         kpis = _kpis(conn, inventory_state)
+        supply_state = supply_planner.state(conn)
         return {"causes": agent.causes_state(conn), "queue": agent.queue_state(conn),
                 "log": agent.log_state(conn), "config": agent.get_config(conn),
                 "kpis": kpis, "materials": _materials(conn),
                 "dashboard": _dashboard(conn), "inventory": inventory_state,
-                "supply": supply_planner.state(conn)}
+                "supply": supply_state,
+                "control": _control_tower(conn, inventory_state, supply_state)}
     finally:
         conn.close()
 
@@ -595,6 +597,71 @@ def _kpis(conn, inventory_state: dict | None = None) -> dict:
             "governance_mode": "approval_only"}
 
 
+def _control_tower(conn, inventory_state: dict, supply_state: dict) -> dict:
+    """Consolidated control-tower figures for the Inventory Management agent:
+    avoidable order shortages, excess positions, and cancellable POs — each as
+    a count AND a value so no tile ever shows a placeholder."""
+    exposure = _exposure(conn)
+    shortage_orders = len(exposure)
+    shortage_units = round(sum(e.get("qty") or 0 for e in exposure.values()), 1)
+    shortage_value = round(sum(e["value"] for e in exposure.values()), 2)
+
+    open_reduce = [r for r in supply_state.get("recs", [])
+                   if r["status"] == "open" and r["rtype"] == "reduce"]
+    excess_matnrs = {r["matnr"] for r in inventory_state.get("rows", [])
+                     if r["status"] == "excess"} | {r["matnr"] for r in open_reduce}
+    excess_value, _n = _avoidable_commitment(conn)
+
+    # POs the plan can safely cancel: distinct PO schedule lines inside open
+    # "reduce" recommendations, valued at their still-open quantity
+    po_lines: dict[tuple, float] = {}
+    for rec in open_reduce:
+        for op in rec.get("ops", []):
+            if op.get("op") != "delete_schedule_line":
+                continue
+            key = (op.get("ebeln"), op.get("ebelp"))
+            if key in po_lines or not key[0]:
+                continue
+            row = db.one(conn, """SELECT p.MATNR, p.NETPR,
+                       SUM(e.MENGE - IFNULL(e.WEMNG, 0)) AS OPEN_QTY
+                       FROM EKPO p JOIN EKET e ON e.EBELN=p.EBELN AND e.EBELP=p.EBELP
+                       WHERE p.EBELN=? AND p.EBELP=? GROUP BY p.EBELN, p.EBELP""",
+                         key)
+            if row:
+                price = row["NETPR"] or agent.price_of(conn, row["MATNR"], agent.PLANT)
+                po_lines[key] = max(0.0, (row["OPEN_QTY"] or 0)) * price
+    pos_to_cancel = len({k[0] for k in po_lines})
+    pos_cancel_value = round(sum(po_lines.values()), 2)
+
+    # sister-plant (depot) stock so the deep dive can show every network site
+    depot_rows = []
+    for r in db.rows(conn, """SELECT d.MATNR, SUM(d.LABST) AS QTY FROM MARD d
+                              WHERE d.WERKS='1100' AND d.LABST > 0
+                              GROUP BY d.MATNR ORDER BY d.MATNR"""):
+        price = agent.price_of(conn, r["MATNR"], agent.PLANT)
+        depot_rows.append({"matnr": r["MATNR"], "name": agent.maktx(conn, r["MATNR"]),
+                           "qty": r["QTY"], "meins": _meins(conn, r["MATNR"]),
+                           "value": round((r["QTY"] or 0) * price, 2)})
+    total_units = round(sum(r["stock"] or 0 for r in inventory_state.get("rows", []))
+                        + sum(r["qty"] or 0 for r in depot_rows), 1)
+    return {
+        "shortage_orders": shortage_orders, "shortage_units": shortage_units,
+        "shortage_value": shortage_value,
+        "excess_materials": len(excess_matnrs), "excess_value": excess_value,
+        "pos_to_cancel": pos_to_cancel, "pos_cancel_value": pos_cancel_value,
+        "depot_rows": depot_rows, "network_units": total_units,
+        "sites": [
+            {"werks": agent.PLANT, "name": "Chakan vehicle plant",
+             "materials": inventory_state.get("total", 0),
+             "units": round(sum(r["stock"] or 0
+                                for r in inventory_state.get("rows", [])), 1)},
+            {"werks": "1100", "name": "Nashik plant depot",
+             "materials": len(depot_rows),
+             "units": round(sum(r["qty"] or 0 for r in depot_rows), 1)},
+        ],
+    }
+
+
 def _materials(conn) -> list[dict]:
     return db.rows(conn, """
         SELECT m.MATNR, k.MAKTX, m.MTART, c.WERKS, c.DISMM, c.DISPO, c.BESKZ,
@@ -667,6 +734,38 @@ def supply_undo(rec_id: str, body: ReleaseBody):
     try:
         supply_planner.undo_rec(conn, rec_id, body.actor)
         return supply_planner.state(conn)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- AI PO draft
+
+@app.get("/api/materials/{matnr}/po-draft")
+def po_draft(matnr: str):
+    conn = conn_()
+    try:
+        return supply_planner.draft_po(conn, matnr)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    finally:
+        conn.close()
+
+
+class PoCreateBody(BaseModel):
+    actor: str = "Material planner"
+    qty: float
+    eindt: str | None = None
+
+
+@app.post("/api/materials/{matnr}/po-create")
+def po_create(matnr: str, body: PoCreateBody):
+    conn = conn_()
+    try:
+        result = supply_planner.create_po_from_draft(conn, matnr, body.actor,
+                                                     body.qty, body.eindt)
+        return {"result": result, **supply_planner.state(conn)}
     except ValueError as e:
         raise HTTPException(400, str(e))
     finally:
@@ -1086,7 +1185,36 @@ def _md04(conn, matnr: str, werks: str = "1000") -> dict:
     return {"header": kp, "maktx": agent.maktx(conn, matnr), "elements": tb,
             "used_in_models": usage, "lead_time": lead_time,
             "recommendations": _material_recommendations(conn, matnr, lead_time),
-            "available_horizons": [7, 30, 60]}
+            "available_horizons": [7, 30, 60],
+            "stats": _material_stats(conn, matnr, werks, tb)}
+
+
+def _material_stats(conn, matnr: str, werks: str, tb: list[dict]) -> dict:
+    """Transaction-level figures for the material workbench KPI strip."""
+    inbound = [r for r in tb if r["DELKZ"] in ("BE", "BA", "PA", "FE", "U1")
+               and (r["MNG01"] or 0) > 0]
+    outbound = [r for r in tb if r["DELKZ"] in ("VC", "SB")]
+    demand = -sum(r["MNG01"] or 0 for r in outbound)
+    avg_daily = demand / mrp_engine.HORIZON_DAYS if demand > 0 else 0
+    st = db.one(conn, "SELECT SUM(LABST) AS L FROM MARD WHERE MATNR=? AND WERKS=?",
+                (matnr, werks)) or {}
+    stock = st.get("L") or 0
+    po = db.one(conn, """SELECT COUNT(DISTINCT p.EBELN) AS N,
+                SUM(e.MENGE - IFNULL(e.WEMNG, 0)) AS QTY
+                FROM EKPO p JOIN EKET e ON e.EBELN=p.EBELN AND e.EBELP=p.EBELP
+                WHERE p.MATNR=? AND p.WERKS=? AND IFNULL(p.LOEKZ,'')=''
+                  AND IFNULL(p.ELIKZ,'')='' AND (e.MENGE - IFNULL(e.WEMNG,0)) > 0""",
+                (matnr, werks)) or {}
+    return {
+        "inbound_tx": len(inbound), "outbound_tx": len(outbound),
+        "inbound_units": round(sum(r["MNG01"] or 0 for r in inbound), 1),
+        "outbound_units": round(demand, 1),
+        "open_po_count": po.get("N") or 0,
+        "open_po_units": round(po.get("QTY") or 0, 1),
+        "avg_daily_consumption": round(avg_daily, 1),
+        "stock": round(stock, 1),
+        "days_on_hand": round(stock / avg_daily, 1) if avg_daily else None,
+    }
 
 @app.get("/api/md04/{matnr}")
 def md04(matnr: str, werks: str = "1000"):
@@ -1178,6 +1306,107 @@ def chat(body: ChatBody):
         conn.close()
 
 
+# ---------------------------------------------------------------- collaborative resolution hub
+
+WORKFLOW_STATUSES = {"awaiting", "in_progress", "review", "resolved"}
+
+
+def _ensure_workflow(conn):
+    """Persistent collaboration metadata layered over agent-generated work."""
+    conn.execute("""CREATE TABLE IF NOT EXISTS ZWORKFLOW (
+        ITEM_ID TEXT PRIMARY KEY,
+        STATUS TEXT NOT NULL DEFAULT 'awaiting',
+        ASSIGNEE TEXT NOT NULL DEFAULT 'Unassigned',
+        DUE_TEXT TEXT NOT NULL DEFAULT 'Today',
+        UPDATED_AT TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )""")
+    conn.commit()
+
+
+def _workflow(conn) -> list[dict]:
+    _ensure_workflow(conn)
+    items = []
+    causes = {c["cause_id"]: c for c in agent.causes_state(conn)}
+    for q in agent.queue_state(conn):
+        c = causes.get(q["cause_id"], {})
+        material = (c.get("materials") or [""])[0]
+        items.append({
+            "item_id": q["action_id"], "source_id": q["action_id"],
+            "source": "Inventory Management", "kind": "approval",
+            "title": q["title"], "material": material,
+            "material_name": agent.maktx(conn, material) if material else "Multiple materials",
+            "priority": c.get("priority", "P2"), "ai_flagged": True,
+            "ai_note": c.get("priority_reason") or "AI traced this exception to a governed action.",
+            "action_label": "Review approval", "value_inr": q.get("value_inr") or 0,
+        })
+    supply_planner.ensure_table(conn)
+    for r in supply_planner.state(conn)["recs"]:
+        if r["status"] != "open":
+            continue
+        label = {"buy": "Create purchase order", "transfer": "Release transfer",
+                 "reduce": "Cancel excess supply"}[r["rtype"]]
+        items.append({
+            "item_id": r["rec_id"], "source_id": r["rec_id"],
+            "source": "Material Management" if r["rtype"] == "buy" else "Rebalance Agent",
+            "kind": r["rtype"], "title": f"{label}: {r['mat_name']}",
+            "material": r["matnr"], "material_name": r["mat_name"],
+            "priority": r.get("priority") or "P2", "ai_flagged": True,
+            "ai_note": r["rationale"], "action_label": label,
+            "value_inr": r.get("value_inr") or 0,
+        })
+    saved = {r["ITEM_ID"]: r for r in db.rows(conn, "SELECT * FROM ZWORKFLOW")}
+    for item in items:
+        meta = saved.get(item["item_id"], {})
+        seeded_status = "in_progress" if item["kind"] == "transfer" else "awaiting"
+        seeded_assignee = "Aarav Patel" if item["kind"] == "transfer" else "Unassigned"
+        item.update({
+            "status": meta.get("STATUS", seeded_status),
+            "assignee": meta.get("ASSIGNEE", seeded_assignee),
+            "due_text": meta.get("DUE_TEXT", "Today"),
+            "updated_at": meta.get("UPDATED_AT", ""),
+        })
+    order = {"P1": 0, "P2": 1, "P3": 2}
+    return sorted(items, key=lambda x: (order.get(x["priority"], 9), -x["value_inr"]))
+
+
+@app.get("/api/workflow")
+def workflow_state():
+    conn = conn_()
+    try:
+        return {"items": _workflow(conn)}
+    finally:
+        conn.close()
+
+
+class WorkflowBody(BaseModel):
+    status: str | None = None
+    assignee: str | None = None
+    due_text: str | None = None
+
+
+@app.post("/api/workflow/{item_id}")
+def workflow_update(item_id: str, body: WorkflowBody):
+    conn = conn_()
+    try:
+        _ensure_workflow(conn)
+        if body.status is not None and body.status not in WORKFLOW_STATUSES:
+            raise HTTPException(400, "unknown workflow status")
+        current = db.one(conn, "SELECT * FROM ZWORKFLOW WHERE ITEM_ID=?", (item_id,)) or {}
+        conn.execute("""INSERT OR REPLACE INTO ZWORKFLOW
+            (ITEM_ID, STATUS, ASSIGNEE, DUE_TEXT, UPDATED_AT)
+            VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)""", (
+                item_id, body.status or current.get("STATUS", "awaiting"),
+                body.assignee if body.assignee is not None else current.get("ASSIGNEE", "Unassigned"),
+                body.due_text if body.due_text is not None else current.get("DUE_TEXT", "Today"),
+            ))
+        agent.log(conn, body.assignee or "Planner", "workflow_update", action_id=item_id,
+                  detail=json.dumps(body.model_dump(exclude_none=True)))
+        conn.commit()
+        return {"items": _workflow(conn)}
+    finally:
+        conn.close()
+
+
 @app.post("/api/reset")
 def reset():
     generate_dataset.main()
@@ -1194,7 +1423,11 @@ def reset():
 
 @app.get("/")
 def index():
-    return FileResponse(os.path.join(FRONTEND, "index.html"))
+    # no-store: the entry page must always be fresh so its versioned asset
+    # URLs (?v=N) can never pair a stale HTML with a newer script, or vice
+    # versa — that mismatch renders the shell with no data and dead controls
+    return FileResponse(os.path.join(FRONTEND, "index.html"),
+                        headers={"Cache-Control": "no-store"})
 
 
 app.mount("/static", StaticFiles(directory=FRONTEND), name="static")

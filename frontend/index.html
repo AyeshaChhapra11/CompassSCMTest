@@ -1,982 +1,191 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#F8F8FA">
-<title>Compass · Automotive Material Risk</title>
-<link rel="preconnect" href="https://api.fontshare.com">
-<link href="https://api.fontshare.com/v2/css?f[]=satoshi@400,500,700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/styles.css">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f7f7f8">
+  <title>Compass · Inventory Intelligence</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23e85a30'/%3E%3Ctext x='16' y='22' font-family='Arial' font-size='17' font-weight='800' fill='white' text-anchor='middle'%3EC%3C/text%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://api.fontshare.com">
+  <link href="https://api.fontshare.com/v2/css?f[]=satoshi@400,500,600,700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/styles.css?v=5">
 </head>
 <body>
-
-<!-- ================= agent hub ================= -->
-<div class="view" id="view-hub">
-  <header class="topbar">
-    <div class="brand">
-      <span class="brand-mark">◮</span>
-      <div>
-        <div class="brand-name">Compass</div>
-        <div class="brand-sub">Sahyadri Motors · Chakan vehicle plant</div>
-      </div>
-    </div>
-  </header>
-  <main class="hub">
-    <h1 class="hub-title">Your agents</h1>
-    <p class="hub-sub">Decision agents watching the vehicle plant against the
-      current SAP plan — SUVs, pickups, LCVs, tractors and EVs. They recommend
-      actions with evidence; named business owners approve every system change.</p>
-    <div class="hub-cards">
-      <button class="hub-card" data-open-view="inventory">
-        <span class="hub-icon">◮</span>
-        <span class="hub-name">Inventory Agent</span>
-        <span class="hub-desc">Watches every part against the vehicle build plan —
-          castings to seat sets — traces alerts to their root cause and routes
-          every proposed change to the right approver.</span>
-        <span class="hub-kpis" id="hub-inv-kpis"></span>
-        <span class="hub-open">Open agent ›</span>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Primary navigation">
+      <button class="brand" data-route="inventory" aria-label="Compass home">
+        <span class="brand-mark">C</span>
+        <span class="brand-copy"><strong>Compass</strong><small>Inventory intelligence</small></span>
       </button>
-      <button class="hub-card" data-open-view="supply">
-        <span class="hub-icon">⬢</span>
-        <span class="hub-name">Supply Planner</span>
-        <span class="hub-desc">Decides how the plant meets the build plan: what to
-          buy or move between plants, from which supplier, and when — then drafts
-          the purchase orders for your release. Also trims supply nobody needs.</span>
-        <span class="hub-kpis" id="hub-sup-kpis"></span>
-        <span class="hub-open">Open agent ›</span>
-      </button>
-    </div>
-  </main>
-</div>
 
-<!-- ================= inventory agent ================= -->
-<div class="view active" id="view-inventory">
+      <nav class="nav-list">
+        <p class="nav-label">Agents</p>
+        <button class="nav-item active" data-route="inventory"><span class="nav-icon">⌁</span><span>Inventory Management</span><small id="nav-risk-count">—</small></button>
+        <button class="nav-item" data-route="material"><span class="nav-icon">▦</span><span>Material Management</span></button>
+        <button class="nav-item" data-route="rebalance"><span class="nav-icon">⇄</span><span>Rebalance Agent</span><small id="nav-move-count">—</small></button>
+        <p class="nav-label workspace-label">Workspace</p>
+        <button class="nav-item" data-route="resolution"><span class="nav-icon">✓</span><span>Resolution Hub</span><small id="nav-work-count">—</small></button>
+      </nav>
 
-<header class="topbar">
-  <div class="brand">
-    <span class="brand-mark">◮</span>
-    <div>
-      <div class="brand-name">Compass</div>
-      <div class="brand-sub">Automotive Material Risk · Chakan vehicle plant</div>
-    </div>
-  </div>
-
-  <div class="andon" id="andon" data-state="idle">
-    <span class="andon-lamp"></span>
-    <span class="andon-text" id="andon-text">Ready</span>
-  </div>
-
-  <div class="kpis" id="kpis">
-    <div class="kpi" title="Distinct open P1 root-cause decisions that can affect production within seven days"><span class="kpi-num critical-text" id="kpi-exceptions">–</span><span class="kpi-lbl">P1 production risks</span></div>
-    <div class="kpi" title="Distinct vehicle-order units exposed across open root causes; overlapping causes are counted once"><span class="kpi-num" id="kpi-materials">–</span><span class="kpi-lbl">vehicle units at risk</span></div>
-    <div class="kpi" title="First date any material's projected closing balance falls below zero"><span class="kpi-num" id="kpi-revenue">–</span><span class="kpi-lbl">earliest projected shortage</span></div>
-    <div class="kpi" title="Governed actions currently waiting for a named business approver"><span class="kpi-num" id="kpi-pending">–</span><span class="kpi-lbl">awaiting approval</span></div>
-    <div class="kpi" title="Deduplicated value of open supply that can potentially be reduced or cancelled without breaking the 60-day plan"><span class="kpi-num" id="kpi-auto">–</span><span class="kpi-lbl">avoidable supply commitment</span></div>
-  </div>
-
-  <button class="btn btn-dataset" data-open-view="dataset"
-          title="What's inside the synthetic SAP dataset behind this demo">
-    <span class="btn-dataset-mark">⬡</span> Dataset
-  </button>
-</header>
-
-<main class="layout">
-
-  <!-- ============ agent log strip ============ -->
-  <section class="agentlog">
-    <div class="agentlog-head">
-      <span>Assistant</span>
-      <button class="btn btn-scan" id="btn-scan">Run daily review</button>
-    </div>
-    <div class="agentlog-feed" id="feed" aria-live="polite"></div>
-    <form class="agentlog-input" id="chat-form">
-      <input id="chat-input" type="text" autocomplete="off"
-             placeholder="Try: scan · status · explain RC01">
-      <button class="btn" type="submit">Send</button>
-    </form>
-  </section>
-
-  <!-- ============ workspace ============ -->
-  <section class="workspace">
-    <nav class="tabs">
-      <button class="tab active" data-tab="command">Decision center</button>
-      <button class="tab" data-tab="inv">Material health <span class="count red" id="count-inv"></span></button>
-      <button class="tab" data-tab="network">Network</button>
-      <button class="tab" data-tab="agent">All decisions <span class="count amber" id="count-queue"></span></button>
-      <button class="tab" data-tab="overview">Overview</button>
-      <button class="tab" data-tab="log">History</button>
-      <button class="tab" data-tab="data">SAP data</button>
-      <div class="tabs-right">
-        <span class="policy-pill" title="Pilot governance: every ERP write needs a named business approver">Approval-only pilot</span>
-        <button class="btn btn-ghost" id="btn-reset" title="Regenerate the demo dataset">Reset demo</button>
+      <div class="sidebar-foot">
+        <div class="ai-status"><span class="pulse"></span><div><strong>AI monitors active</strong><small>Last review · just now</small></div></div>
+        <button class="user-chip" aria-label="Open user menu"><span>AP</span><div><strong>Aarav Patel</strong><small>Material planner</small></div><b>⌄</b></button>
       </div>
-    </nav>
+    </aside>
 
-    <!-- ============ fixed automotive decision queues ============ -->
-    <div class="pane active" id="pane-command">
-      <div class="command-hero">
+    <main class="main-shell">
+      <header class="topbar">
         <div>
-          <span class="eyebrow">Today’s material decisions</span>
-          <h1>Protect the build plan. Stabilize inbound. Release cash.</h1>
-          <p>Purchased production materials only · 60-day horizon · SAP MRP remains the system of record.</p>
+          <button class="mobile-menu" id="mobile-menu" aria-label="Open navigation">☰</button>
+          <p class="crumb" id="page-crumb">Agent 01 · Inventory Management</p>
+          <h1 id="page-title">Network control tower</h1>
         </div>
-        <div class="scope-note">
-          <span>Decision policy</span>
-          <strong>Human approval required</strong>
-          <small>No autonomous PO, quality-stock, or master-data changes.</small>
+        <div class="top-actions">
+          <span class="data-pill"><i></i> SAP data synced <b id="as-of">—</b></span>
+          <button class="icon-button" aria-label="Search">⌕</button>
+          <button class="icon-button notification" data-route="resolution" aria-label="Open resolution hub">♢<b id="top-work-count">0</b></button>
+          <button class="primary-button" id="daily-review">Run AI review <span>↗</span></button>
         </div>
-      </div>
-      <section class="today-overview panel" id="today-overview">
-        <div class="today-overview-head">
-          <div>
-            <span class="eyebrow">Inventory position today</span>
-            <div class="today-headline-row">
-              <span class="overall-dot" id="today-status-dot"></span>
-              <h2 id="today-headline">Loading the current material position…</h2>
+      </header>
+
+      <div class="page-stack">
+        <section class="page active" id="page-inventory" data-page="inventory">
+          <div class="section-heading intro-heading">
+            <div><span class="section-index">01</span><div><h2>State of network</h2><p>A live, consolidated view of materials, locations, and supply health.</p></div></div>
+            <button class="text-button" data-route="material">Open material workbench <span>→</span></button>
+          </div>
+          <div class="metric-grid" id="network-metrics"></div>
+
+          <section class="section-card risk-card">
+            <div class="section-heading">
+              <div><span class="section-index danger">02</span><div><h2>Inventory value at risk</h2><p>Pro-active alerts on deviations that lead to stock-outs, waste, or excess if not addressed.</p></div></div>
+              <button class="primary-button" data-route="rebalance">Take action now (Rebalance) <span>→</span></button>
             </div>
-            <p id="today-summary"></p>
-          </div>
-          <div class="today-actions">
-            <span class="asof" id="today-asof"></span>
-            <button class="btn btn-ghost" data-open-tab="inv">Open material health</button>
-            <button class="btn btn-ghost" data-open-tab="agent">View approvals</button>
-          </div>
-        </div>
-        <div class="today-metrics" id="today-metrics"></div>
-      </section>
-      <div class="decision-summary" id="decision-summary"></div>
-      <div class="decision-grid">
-        <section class="decision-lane lane-protect">
-          <header><div><span class="lane-index">01</span><h2>Protect production</h2></div><span class="lane-count" id="decision-protect-count">0</span></header>
-          <p class="lane-purpose">Physical shortages and line-stop exposure, earliest first.</p>
-          <div class="decision-list" id="decision-protect"></div>
-        </section>
-        <section class="decision-lane lane-stabilize">
-          <header><div><span class="lane-index">02</span><h2>Stabilize inbound</h2></div><span class="lane-count" id="decision-stabilize-count">0</span></header>
-          <p class="lane-purpose">Late supply, execution backlog, and planning-parameter drift.</p>
-          <div class="decision-list" id="decision-stabilize"></div>
-        </section>
-        <section class="decision-lane lane-cash">
-          <header><div><span class="lane-index">03</span><h2>Release cash</h2></div><span class="lane-count" id="decision-cash-count">0</span></header>
-          <p class="lane-purpose">Supply that can be reduced, deferred, or cancelled safely.</p>
-          <div class="decision-list" id="decision-cash"></div>
-        </section>
-      </div>
-    </div>
+            <div class="risk-summary six" id="risk-summary"></div>
+          </section>
 
-    <!-- ============ inventory status board ============ -->
-    <div class="pane" id="pane-inv">
-      <div class="inv-tiles" id="inv-tiles"></div>
-      <section class="leadtime-overview panel">
-        <div class="panel-head">
-          <div>
-            <span class="eyebrow">Supplier reality vs SAP</span>
-            <h2 class="panel-title">Lead-time visibility</h2>
-          </div>
-          <span class="panel-sub" id="leadtime-summary"></span>
-        </div>
-        <div class="leadtime-visual" id="leadtime-visual"></div>
-      </section>
-      <div class="inv-toolbar">
-        <span class="hint" id="inv-note"></span>
-        <span class="inv-toolbar-right">
-          <span class="filter-chips" id="inv-type-chips"></span>
-          <span class="viewtoggle" role="group" aria-label="Next-60-days column style">
-            <button class="vt-btn active" data-invview="trend" title="Stock level over time">Trend</button>
-            <button class="vt-btn" data-invview="health" title="Health per day/week, like a traffic strip">Health</button>
-          </span>
-          <span class="viewtoggle horizon-toggle" role="group" aria-label="Projection horizon">
-            <button class="vt-btn" data-horizon="7">7 days</button>
-            <button class="vt-btn" data-horizon="30">30 days</button>
-            <button class="vt-btn active" data-horizon="60">60 days</button>
-          </span>
-          <span class="hint">Click any row for the full stock projection</span>
-        </span>
-      </div>
-      <div class="legend strip-legend hidden" id="strip-legend">
-        <span class="legend-item"><span class="bk bk-ok"></span>Fine</span>
-        <span class="legend-item"><span class="bk bk-buffer"></span>Below safety buffer</span>
-        <span class="legend-item"><span class="bk bk-short"></span>Runs out</span>
-        <span class="legend-item"><span class="bk bk-excess"></span>More than needed</span>
-        <span class="hint">7 days, then weekly buckets to day 60</span>
-      </div>
-      <div class="grid-wrap inv-wrap">
-        <table class="grid" id="inv-table">
-          <thead><tr id="inv-head-row">
-            <th>Status</th><th>Material</th><th>Risk hits in</th><th>Supplier lead time</th>
-            <th class="r">On hand</th><th class="r">Safety stock</th>
-            <th class="r">Incoming (60d)</th><th class="r">Demand (60d)</th>
-            <th>Next 60 days</th><th class="r">Stock value</th>
-            <th>Agent</th>
-          </tr></thead>
-          <tbody></tbody>
-        </table>
-      </div>
-    </div>
+          <section class="section-card deepdive-card">
+            <div class="section-heading deep-head">
+              <div><span class="section-index dark">03</span><div><h2>Network deep dive</h2><p>Projected inventory by material, with the next best agent already selected.</p></div></div>
+              <div class="table-tools"><label class="search-box">⌕<input id="network-search" type="search" placeholder="Search material"></label><button class="icon-button" id="network-filter" title="Show risks only">≡</button></div>
+            </div>
+            <div class="subtabs" id="network-tabs">
+              <button class="active" data-network-tab="all">Total network overview</button>
+              <button data-network-tab="excess">Excess overview</button>
+              <button data-network-tab="stockout">Stock-out overview</button>
+              <button data-network-tab="supply">Days of supply</button>
+              <button data-network-tab="map">Map</button>
+            </div>
+            <div class="table-wrap" id="network-table-wrap">
+              <table class="data-table network-table">
+                <thead id="network-head"></thead>
+                <tbody id="network-body"></tbody>
+              </table>
+            </div>
+            <div class="network-map" id="network-map" hidden></div>
+          </section>
+        </section>
 
-    <!-- ============ network map ============ -->
-    <div class="pane" id="pane-network">
-      <div class="net-layout">
-        <div class="net-map panel">
-          <div class="panel-head">
-            <h2 class="panel-title">Supply network</h2>
-            <div class="legend net-legend">
-              <span class="legend-item"><span class="dot" style="background:var(--success)"></span>Fine</span>
-              <span class="legend-item"><span class="dot" style="background:var(--warning)"></span>Below buffer</span>
-              <span class="legend-item"><span class="dot" style="background:var(--critical)"></span>Will run short / late</span>
-              <span class="legend-item"><span class="dot" style="background:var(--info)"></span>Excess</span>
+        <section class="page" id="page-material" data-page="material">
+          <div class="workbench-layout">
+            <aside class="selector-panel">
+              <div class="selector-title"><span class="section-index">01</span><div><h2>Select scope</h2><p>Choose a plant and material.</p></div></div>
+              <label class="field-label">Plant<select id="plant-select"><option value="1000">Chakan vehicle plant · 1000</option><option value="1100">Nashik plant depot · 1100</option></select></label>
+              <label class="field-label">Material<select id="material-select"></select></label>
+              <div class="scope-card" id="scope-card"></div>
+              <div class="ai-sidecard"><span class="ai-glyph">✦</span><div><strong>Material AI</strong><p id="material-ai-note">Select a material to see its recommended action.</p></div></div>
+              <button class="primary-button full" id="ai-po-btn">✦ Draft purchase order (AI)</button>
+              <button class="outline-button full" id="send-to-resolution">Assign for resolution <span>→</span></button>
+            </aside>
+
+            <div class="material-main">
+              <div class="material-header">
+                <div><p class="eyebrow" id="material-code">—</p><h2 id="material-title">Material detail</h2><p id="material-subtitle">Inventory, demand, supply and work-in-progress.</p></div>
+                <span class="status-pill" id="material-status">Loading</span>
+              </div>
+              <div class="subtabs material-tabs">
+                <button class="active" data-material-tab="overview">Inventory level overview</button>
+                <button data-material-tab="daily">Daily inventory management</button>
+              </div>
+
+              <div class="material-pane active" id="material-overview">
+                <div class="metric-grid compact" id="material-metrics"></div>
+                <section class="chart-card">
+                  <div class="chart-head"><div><h3>Inventory timeline</h3><p>Projected physical balance with every planned receipt and consumption.</p></div><div class="chart-tools"><label class="check-label"><input type="checkbox" id="oos-toggle" checked> Show “out of stock” line</label><div class="chart-legend"><span><i class="line inventory"></i>Inventory</span><span><i class="line po"></i>Purchase order</span><span><i class="line production"></i>Production receipt</span><span><i class="line safety"></i>Safety stock</span><span><i class="dot shortage"></i>Out of stock</span></div></div></div>
+                  <canvas id="inventory-chart" height="240" aria-label="Projected inventory timeline"></canvas>
+                </section>
+                <div class="two-column-detail">
+                  <section class="detail-card"><div class="detail-head"><div><h3>Available at other locations</h3><p>Transferable stock across the network.</p></div><button class="text-button" data-route="rebalance">Ask Rebalance <span>→</span></button></div><div id="other-locations"></div></section>
+                  <section class="detail-card"><div class="detail-head"><div><h3>AI recommendation</h3><p>Best action using the full 60-day plan.</p></div><span class="ai-badge">✦ AI</span></div><div id="material-recommendation"></div></section>
+                </div>
+              </div>
+
+              <div class="material-pane" id="material-daily">
+                <div class="daily-hero"><div><span class="ai-badge">✦ AI daily brief</span><h3 id="daily-brief-title">Today’s inventory plan</h3><p id="daily-brief-copy"></p></div><button class="primary-button" id="daily-action">Take recommended action</button></div>
+                <div class="table-wrap"><table class="data-table daily-table daily-pivot"><thead id="daily-head"></thead><tbody id="daily-body"></tbody></table></div>
+              </div>
             </div>
           </div>
-          <div id="net-svg-wrap"></div>
-        </div>
-        <aside class="net-panel panel" id="net-panel"></aside>
-      </div>
-    </div>
-
-    <!-- ============ alerts & approvals ============ -->
-    <div class="pane" id="pane-agent">
-      <section class="agent-section" id="queue-section">
-        <div class="section-head">
-          <h2 class="section-title">Waiting for your approval</h2>
-          <span class="panel-sub" id="queue-sub"></span>
-        </div>
-        <div class="empty-inline" id="queue-empty">
-          ✓ All clear — nothing needs your sign-off right now.
-        </div>
-        <div class="qlist" id="queue-cards"></div>
-      </section>
-      <section class="agent-section">
-        <div class="section-head">
-          <h2 class="section-title">Issues the agent flagged</h2>
-          <span class="panel-sub" id="causes-sub"></span>
-          <span class="filter-chips" id="cause-filters"></span>
-        </div>
-        <div class="empty-inline" id="causes-empty">
-          Nothing flagged yet. Press <b>Run daily review</b> and the agent will look
-          through every material's supply plan.
-        </div>
-        <div class="cards" id="cards"></div>
-      </section>
-    </div>
-
-    <div class="pane" id="pane-overview">
-      <div class="empty" id="ov-empty">
-        Nothing on the board yet. Press <b>Run daily review</b> — the overview fills in as
-        the agent looks through your plan.
-      </div>
-      <div id="ov-body" class="hidden">
-        <div class="tiles" id="ov-tiles"></div>
-
-        <section class="panel needs-you" id="ov-needs">
-          <div class="panel-head">
-            <h2 class="panel-title">Needs you</h2>
-            <span class="panel-sub" id="ov-queue-sub"></span>
-          </div>
-          <div id="ov-pending"></div>
         </section>
 
-        <section class="panel">
-          <div class="panel-head">
-            <h2 class="panel-title">Vehicle models — order book at risk</h2>
-            <span class="panel-sub">click a model for its stock projection</span>
+        <section class="page" id="page-rebalance" data-page="rebalance">
+          <div class="rebalance-hero">
+            <div><span class="ai-badge inverse">✦ Rebalance AI</span><h2>Move inventory where it works harder.</h2><p>Every recommendation is checked against plant demand, transit time, safety stock, and working capital.</p></div>
+            <div class="hero-stat"><small>Capital opportunity</small><strong id="capital-opportunity">—</strong><span>across open recommendations</span></div>
           </div>
-          <div class="barlist" id="ov-models"></div>
-        </section>
-
-        <div class="panels">
-          <section class="panel">
-            <div class="panel-head">
-              <h2 class="panel-title">Biggest issues first</h2>
-              <span class="panel-sub">click a row for the full story</span>
+          <section class="section-card excess-alerts-card">
+            <div class="section-heading">
+              <div><span class="section-index">01</span><div><h2>All network excess alerts</h2><p>Live deviations propagated through the 60-day plan to anticipate future projected inventory.</p></div></div>
+              <span class="status-pill status-excess" id="excess-alert-count">0 alerts</span>
             </div>
-            <div class="barlist" id="ov-ladder"></div>
+            <div class="excess-split">
+              <div class="table-wrap excess-table-wrap">
+                <table class="data-table excess-table">
+                  <thead><tr><th>Site name</th><th>Item name</th><th class="num">Excess over target qty</th><th class="num">Excess value</th><th>Earliest excess date</th></tr></thead>
+                  <tbody id="excess-body"></tbody>
+                </table>
+              </div>
+              <div class="excess-chart-pane">
+                <div class="chart-head"><div><h3 id="excess-chart-title">Projected inventory</h3><p>Blue is projected balance; dashed amber is the excess target.</p></div></div>
+                <canvas id="excess-chart" height="230" aria-label="Projected inventory for the selected excess alert"></canvas>
+              </div>
+            </div>
           </section>
-          <section class="panel">
-            <div class="panel-head"><h2 class="panel-title">What kind of alerts</h2></div>
-            <div class="barlist" id="ov-excmix"></div>
-          </section>
-          <section class="panel">
-            <div class="panel-head"><h2 class="panel-title">Customers exposed</h2></div>
-            <div class="barlist" id="ov-oem"></div>
-          </section>
-          <section class="panel">
-            <div class="panel-head"><h2 class="panel-title">Recent activity</h2></div>
-            <div id="ov-activity"></div>
-          </section>
-        </div>
+          <div class="section-heading intro-heading reposition-heading">
+            <div><span class="section-index">02</span><div><h2>Repositioning recommendations</h2><p>For each disruption, Rebalance AI offers a remediation — gain context, accept, and execute.</p></div></div>
+          </div>
+          <div class="subtabs rebalance-tabs"><button class="active" data-rebalance-tab="moves">Rebalance network <b id="move-tab-count">0</b></button><button data-rebalance-tab="liquidate">Liquidate excess <b id="liquidate-tab-count">0</b></button></div>
+          <div class="rebalance-grid">
+            <section class="alert-list-card">
+              <div class="list-head"><div><h3 id="rebalance-list-title">Network opportunities</h3><p>Select an AI recommendation to inspect the impact.</p></div><label class="search-box">⌕<input id="rebalance-search" type="search" placeholder="Search"></label></div>
+              <div id="rebalance-list"></div>
+            </section>
+            <section class="recommendation-panel" id="recommendation-panel"></section>
+          </div>
+        </section>
+
+        <section class="page" id="page-resolution" data-page="resolution">
+          <div class="resolution-hero">
+            <div><span class="ai-badge">✦ AI-assisted collaboration</span><h2>Turn every signal into an owned resolution.</h2><p>One shared workspace for agent-raised actions, peer assignments, and governed execution.</p></div>
+            <div class="resolution-people"><span>AP</span><span>NK</span><span>SM</span><span>+3</span><small>6 collaborators online</small></div>
+          </div>
+          <div class="resolution-stats" id="resolution-stats"></div>
+          <div class="resolution-toolbar">
+            <div class="filter-group"><button class="filter-button active" data-work-filter="all">All work</button><button class="filter-button" data-work-filter="P1">Priority P1</button><button class="filter-button" data-work-filter="mine">Assigned to me</button><button class="filter-button" data-work-filter="ai">AI actions</button></div>
+            <div><label class="search-box">⌕<input id="work-search" type="search" placeholder="Search work"></label><button class="outline-button" id="refresh-work">Refresh</button></div>
+          </div>
+          <div class="kanban" id="kanban"></div>
+        </section>
       </div>
-    </div>
-
-    <div class="pane" id="pane-log">
-      <table class="grid" id="log-table">
-        <thead><tr><th>Time</th><th>Actor</th><th>Event</th><th>Action</th><th>Detail</th></tr></thead>
-        <tbody></tbody>
-      </table>
-    </div>
-
-    <div class="pane" id="pane-data">
-      <div class="data-toolbar">
-        <select id="table-select"></select>
-        <span class="hint">Raw SAP-structured tables for verification · first 200 rows</span>
-      </div>
-      <div class="grid-wrap"><table class="grid mono" id="data-table"></table></div>
-    </div>
-  </section>
-</main>
-
-</div><!-- /view-inventory -->
-
-<!-- ================= supply planner ================= -->
-<div class="view" id="view-supply">
-  <header class="topbar">
-    <button class="btn btn-ghost btn-back" data-open-view="inventory" title="Back to the decision center">‹ Decision center</button>
-    <div class="brand">
-      <span class="brand-mark sup">⬢</span>
-      <div>
-        <div class="brand-name">Compass</div>
-        <div class="brand-sub">Replenishment &amp; reduction actions · Chakan vehicle plant</div>
-      </div>
-    </div>
-    <button class="btn btn-scan" id="btn-plan">Refresh action plan</button>
-    <span class="hint" id="sup-note">Net requirements → sourcing → purchase orders, drafted for your release</span>
-  </header>
-  <main class="supply">
-    <div class="tiles" id="sup-tiles"></div>
-
-    <section class="panel" id="sup-orders-panel">
-      <div class="panel-head">
-        <h2 class="panel-title">Purchase plan — for your release</h2>
-        <span class="panel-sub" id="sup-orders-sub"></span>
-      </div>
-      <div class="empty-inline" id="sup-orders-empty">
-        No plan yet. Press <b>Refresh action plan</b> and the planner works out what to
-        buy or move, from whom, and when.
-      </div>
-      <div id="sup-orders"></div>
-    </section>
-
-    <section class="panel" id="sup-reduce-panel">
-      <div class="panel-head">
-        <h2 class="panel-title">Trim excess — supply nobody needs</h2>
-        <span class="panel-sub" id="sup-reduce-sub"></span>
-      </div>
-      <div class="empty-inline" id="sup-reduce-empty">Nothing to trim right now.</div>
-      <div id="sup-reduce"></div>
-    </section>
-
-    <section class="panel">
-      <div class="panel-head">
-        <h2 class="panel-title">Decision history</h2>
-        <span class="panel-sub">released and declined recommendations</span>
-      </div>
-      <div class="empty-inline" id="sup-history-empty">No decisions yet.</div>
-      <div id="sup-history"></div>
-    </section>
-  </main>
-</div><!-- /view-supply -->
-
-<!-- ================= synthetic dataset showcase ================= -->
-<div class="view" id="view-dataset">
-  <header class="topbar">
-    <button class="btn btn-ghost btn-back" data-open-view="inventory" title="Back to the decision center">‹ Decision center</button>
-    <div class="brand">
-      <span class="brand-mark ds">⬡</span>
-      <div>
-        <div class="brand-name">Compass</div>
-        <div class="brand-sub">The synthetic SAP dataset behind this demo</div>
-      </div>
-    </div>
-    <span class="hint ds-topnote">Deterministic · single seed · rebuilt end-to-end by <b>Reset demo</b></span>
-  </header>
-
-  <main class="dataset">
-
-    <!-- ---------- 1. what this is ---------- -->
-    <section class="ds-hero">
-      <span class="eyebrow">Section 01 · What this is</span>
-      <h1>A working SAP manufacturing plant, generated from scratch.</h1>
-      <p class="ds-lede">
-        Compass runs against <b>Sahyadri Motors</b> — a fictional Indian vehicle OEM
-        whose <b>Chakan plant (1000)</b> assembles SUVs, pickups, LCVs, tractors and EVs
-        from in-house aggregates plus Tier-1 bought-in components, with <b>Nashik (1100)</b>
-        as the sister plant and parts depot. Nothing here is scraped or anonymised from a
-        real system. Every row is generated by
-        <code>backend/generate_dataset.py</code> into SQLite tables that carry the real
-        SAP table names, the real field names, and the real primary keys.
-      </p>
-      <p class="ds-lede">
-        The point is not volume. The point is that the data is <i>internally consistent</i>:
-        sales orders explode through bills of material into production and planned orders,
-        those orders raise dependent reservations, the reservations draw down stock, and an
-        MRP engine reads the result and writes a genuine MD04 stock/requirements list.
-        Break one link and the exceptions downstream stop making sense — so the agent's
-        findings can always be traced back to a row you can look at.
-      </p>
-      <div class="tiles ds-tiles">
-        <div class="tile"><span class="tile-num">34</span><span class="tile-lbl">tables</span><span class="tile-sub">28 SAP + 6 agent Z-tables</span></div>
-        <div class="tile"><span class="tile-num">~2,700</span><span class="tile-lbl">rows of SAP data</span><span class="tile-sub">excluding agent state</span></div>
-        <div class="tile"><span class="tile-num">54</span><span class="tile-lbl">materials</span><span class="tile-sub">12 FERT · 14 HALB · 28 ROH</span></div>
-        <div class="tile"><span class="tile-num">11</span><span class="tile-lbl">planning use cases</span><span class="tile-sub">one per seeded scenario</span></div>
-        <div class="tile"><span class="tile-num warn">81</span><span class="tile-lbl">MRP exception rows</span><span class="tile-sub">6 distinct SAP exception types</span></div>
-        <div class="tile"><span class="tile-num">60 d</span><span class="tile-lbl">forward horizon</span><span class="tile-sub">plus ~4.5 months of receipt history</span></div>
-      </div>
-    </section>
-
-    <!-- ---------- 2. SAP modules ---------- -->
-    <section class="ds-section">
-      <span class="eyebrow">Section 02 · Coverage</span>
-      <h2 class="ds-h2">The SAP modules it spans</h2>
-      <p class="ds-sub">
-        Material risk is never a single-module problem. A shortage discovered in MRP is
-        caused by a purchasing document, justified by a sales commitment, and fixed by a
-        master-data change. The dataset covers the full loop rather than one slice of it.
-      </p>
-      <div class="ds-modules">
-        <article class="ds-module">
-          <header><span class="ds-mod-tag mm">MM</span><h3>Materials Management</h3></header>
-          <p>Material master, plant/MRP views, stock by storage location, valuation, and
-             the entire purchasing document flow from order through goods receipt.</p>
-          <ul class="ds-tablelist">
-            <li><code>MARA</code> <code>MAKT</code> <span>material master &amp; descriptions</span></li>
-            <li><code>MARC</code> <span>plant view — MRP type, lot size, safety stock, lead time</span></li>
-            <li><code>MARD</code> <span>stock: unrestricted, quality inspection, blocked</span></li>
-            <li><code>MBEW</code> <span>valuation — standard price, stock value</span></li>
-            <li><code>EKKO</code> <code>EKPO</code> <code>EKET</code> <span>PO header, item, schedule lines</span></li>
-            <li><code>EKBE</code> <span>PO history — actual goods receipts</span></li>
-            <li><code>EBAN</code> <span>purchase requisitions (written by approved actions)</span></li>
-            <li><code>LFA1</code> <span>vendor master</span></li>
-          </ul>
-        </article>
-        <article class="ds-module">
-          <header><span class="ds-mod-tag pp">PP</span><h3>Production Planning</h3></header>
-          <p>Multi-level bills of material, released production orders, planned orders,
-             and the dependent reservations that turn a build plan into component demand.</p>
-          <ul class="ds-tablelist">
-            <li><code>MAST</code> <code>STKO</code> <code>STPO</code> <span>BOM link, header, components</span></li>
-            <li><code>AFKO</code> <code>AFPO</code> <span>production order header &amp; item</span></li>
-            <li><code>PLAF</code> <span>planned orders — start, finish, opening date</span></li>
-            <li><code>RESB</code> <span>dependent reservations — the real component demand</span></li>
-          </ul>
-        </article>
-        <article class="ds-module">
-          <header><span class="ds-mod-tag sd">SD</span><h3>Sales &amp; Distribution</h3></header>
-          <p>The demand signal, and the commercial exposure the agent quantifies. Dealer
-             groups and fleet buyers on weekly dispatch schedules — including one order
-             pulled after its material was already bought.</p>
-          <ul class="ds-tablelist">
-            <li><code>VBAK</code> <code>VBAP</code> <span>sales order header &amp; item, incl. rejection reason</span></li>
-            <li><code>VBEP</code> <span>schedule lines — weekly delivery dates &amp; confirmed qty</span></li>
-            <li><code>KNA1</code> <span>customer master</span></li>
-          </ul>
-        </article>
-        <article class="ds-module">
-          <header><span class="ds-mod-tag mrp">MRP</span><h3>Material Requirements Planning</h3></header>
-          <p>Not faked. A net-requirements engine reads stock, receipts and requirements,
-             walks the horizon day by day, and writes the stock/requirements list with the
-             same exception numbers a planner sees in MD04 and MD06.</p>
-          <ul class="ds-tablelist">
-            <li><code>MDKP</code> <span>MRP list header, one per material/plant</span></li>
-            <li><code>MDTB</code> <span>MRP list lines — element, qty, running available qty, exception</span></li>
-            <li><code>T458A</code> <span>exception message texts and MD06 groups</span></li>
-          </ul>
-        </article>
-      </div>
-      <p class="ds-note">
-        <b>One documented deviation.</b> <code>MDTB</code> carries an explicit
-        <code>AUSNR</code> column. Real SAP derives the exception through structure
-        <code>MDEZ</code> against <code>T458A</code> rather than storing it on the line.
-        It is called out in the schema module rather than quietly glossed over.
-      </p>
-    </section>
-
-    <!-- ---------- 3. table inventory ---------- -->
-    <section class="ds-section">
-      <span class="eyebrow">Section 03 · Inventory</span>
-      <h2 class="ds-h2">Every table, and what it holds</h2>
-      <p class="ds-sub">
-        Row counts from a fresh generation. Each table carries the commonly used subset of
-        its real columns — production SAP tables run to hundreds of fields, most of them
-        irrelevant to material planning.
-      </p>
-      <div class="grid-wrap ds-tablewrap">
-        <table class="grid ds-grid">
-          <thead><tr><th>Table</th><th>Module</th><th class="r">Rows</th><th>What it holds</th></tr></thead>
-          <tbody>
-            <tr class="ds-group"><td colspan="4">Material master &amp; stock</td></tr>
-            <tr><td><code>MARA</code></td><td>MM</td><td class="r">54</td><td>Material master — type, group, base unit, weights</td></tr>
-            <tr><td><code>MAKT</code></td><td>MM</td><td class="r">54</td><td>Material descriptions, English</td></tr>
-            <tr><td><code>MARC</code></td><td>MM</td><td class="r">55</td><td>Plant/MRP view — MRP type, controller, lot size, safety stock, planned delivery time, critical-part flag</td></tr>
-            <tr><td><code>MARD</code></td><td>MM</td><td class="r">55</td><td>Storage-location stock — unrestricted, in inspection, blocked</td></tr>
-            <tr><td><code>MBEW</code></td><td>MM</td><td class="r">55</td><td>Valuation — price control, standard price, stock value</td></tr>
-            <tr class="ds-group"><td colspan="4">Bills of material</td></tr>
-            <tr><td><code>MAST</code></td><td>PP</td><td class="r">26</td><td>Material-to-BOM link per plant and usage</td></tr>
-            <tr><td><code>STKO</code></td><td>PP</td><td class="r">26</td><td>BOM header — base quantity, status, valid-from</td></tr>
-            <tr><td><code>STPO</code></td><td>PP</td><td class="r">105</td><td>BOM components — quantity per, item category, scrap</td></tr>
-            <tr class="ds-group"><td colspan="4">Orders &amp; requirements</td></tr>
-            <tr><td><code>AFKO</code></td><td>PP</td><td class="r">27</td><td>Production order header — scheduled start/finish, quantity</td></tr>
-            <tr><td><code>AFPO</code></td><td>PP</td><td class="r">27</td><td>Production order item — delivered qty, pegged sales order</td></tr>
-            <tr><td><code>PLAF</code></td><td>PP</td><td class="r">93</td><td>Planned orders — start, finish and opening dates, procurement type</td></tr>
-            <tr><td><code>RESB</code></td><td>PP</td><td class="r">484</td><td>Dependent reservations — requirement qty and date, per component, per order</td></tr>
-            <tr class="ds-group"><td colspan="4">Purchasing</td></tr>
-            <tr><td><code>EKKO</code></td><td>MM</td><td class="r">168</td><td>PO header — vendor or supplying plant, doc date, release status</td></tr>
-            <tr><td><code>EKPO</code></td><td>MM</td><td class="r">168</td><td>PO item — material, quantity, net price, delivery-complete flag</td></tr>
-            <tr><td><code>EKET</code></td><td>MM</td><td class="r">188</td><td>Schedule lines — committed delivery date and quantity received</td></tr>
-            <tr><td><code>EKBE</code></td><td>MM</td><td class="r">140</td><td>PO history — actual goods receipts with posting date and movement type 101</td></tr>
-            <tr><td><code>EBAN</code></td><td>MM</td><td class="r">0</td><td>Purchase requisitions — empty until an approved action writes one</td></tr>
-            <tr class="ds-group"><td colspan="4">Demand</td></tr>
-            <tr><td><code>VBAK</code></td><td>SD</td><td class="r">13</td><td>Sales order header — customer, net value, requested date</td></tr>
-            <tr><td><code>VBAP</code></td><td>SD</td><td class="r">13</td><td>Sales order item — material, quantity, rejection reason</td></tr>
-            <tr><td><code>VBEP</code></td><td>SD</td><td class="r">73</td><td>Schedule lines — weekly delivery dates, ordered vs confirmed</td></tr>
-            <tr class="ds-group"><td colspan="4">Partners</td></tr>
-            <tr><td><code>KNA1</code></td><td>SD</td><td class="r">5</td><td>Customers — dealer groups and fleet buyers</td></tr>
-            <tr><td><code>LFA1</code></td><td>MM</td><td class="r">7</td><td>Vendors — Tier-1 suppliers by city</td></tr>
-            <tr class="ds-group"><td colspan="4">MRP result</td></tr>
-            <tr><td><code>MDKP</code></td><td>MRP</td><td class="r">54</td><td>MRP list header — one per material, with element count</td></tr>
-            <tr><td><code>MDTB</code></td><td>MRP</td><td class="r">795</td><td>MRP list lines — every receipt and issue in date order with the running available quantity and any exception</td></tr>
-            <tr><td><code>T458A</code></td><td>MRP</td><td class="r">12</td><td>Exception message texts and their MD06 groups</td></tr>
-            <tr class="ds-group"><td colspan="4">Agent state — Z-tables, the convention for customer-owned tables in SAP</td></tr>
-            <tr><td><code>ZCAUSE</code></td><td>Z</td><td class="r">—</td><td>Root causes the agent has diagnosed, with reasoning and impact</td></tr>
-            <tr><td><code>ZACTION</code></td><td>Z</td><td class="r">—</td><td>Proposed actions, their BAPI, approval status, and before-image for undo</td></tr>
-            <tr><td><code>ZSPLAN</code></td><td>Z</td><td class="r">—</td><td>Supply-planner recommendations — buy, transfer, or reduce</td></tr>
-            <tr><td><code>ZLOG</code></td><td>Z</td><td class="r">—</td><td>Audit trail — who did what, when</td></tr>
-            <tr><td><code>ZCONFIG</code></td><td>Z</td><td class="r">7</td><td>Governance policy — this pilot is approval-only</td></tr>
-          </tbody>
-        </table>
-      </div>
-      <p class="ds-note">
-        Z-table counts are left blank because they are agent output, not dataset input —
-        they start empty and fill as you run a review and approve things. Every SAP table
-        above is browsable row by row under <b>Decision center → SAP data</b>.
-      </p>
-    </section>
-
-    <!-- ---------- 4. product structure ---------- -->
-    <section class="ds-section">
-      <span class="eyebrow">Section 04 · Structure</span>
-      <h2 class="ds-h2">Three levels, twelve vehicles, one supply chain</h2>
-      <p class="ds-sub">
-        Every vehicle explodes into aggregates the plant builds itself, which explode again
-        into components bought from Tier-1 suppliers. That depth is what makes the demo
-        interesting: a shortage on a ₹18 hose clamp surfaces three levels below the
-        customer order it puts at risk, and the agent has to walk back up the tree to
-        explain why it matters.
-      </p>
-      <div class="ds-bom">
-        <div class="ds-bom-level">
-          <div class="ds-bom-head"><span class="ds-lvl">Level 0</span><b>FERT</b><span class="ds-lvl-n">12 vehicles</span></div>
-          <ul>
-            <li><code>VH-SUV-TRX</code> Trekker TRX 4x4 SUV</li>
-            <li><code>VH-SUV-TRXL</code> Trekker TRX-L 7-seat SUV</li>
-            <li><code>VH-SUV-RGE</code> Ridge 4x2 Urban SUV</li>
-            <li><code>VH-PIK-D12</code> Dakar Pickup 1.2T</li>
-            <li><code>VH-PIK-D9</code> Dakar Pickup 0.9T</li>
-            <li><code>VH-LCV-C7</code> CityLoad 7 LCV</li>
-            <li><code>VH-LCV-C4</code> CityLoad 4 LCV</li>
-            <li><code>VH-TRC-A57</code> AgriRaj 575 DI Tractor</li>
-            <li><code>VH-TRC-A42</code> AgriRaj 425 Tractor</li>
-            <li><code>VH-EV-VOLTZ</code> Volt-Z Electric SUV <span class="ds-flag">make-to-order</span></li>
-            <li><code>VH-EV-VOLTX</code> Volt-X Long Range EV</li>
-            <li><code>VH-EV-ZIPP</code> Zipp-E City EV <span class="ds-flag">make-to-order</span></li>
-          </ul>
-        </div>
-        <div class="ds-bom-arrow">→</div>
-        <div class="ds-bom-level">
-          <div class="ds-bom-head"><span class="ds-lvl">Level 1</span><b>HALB</b><span class="ds-lvl-n">14 aggregates, built in-house</span></div>
-          <ul>
-            <li><code>AG-ENG-D20</code> 2.0L Diesel Engine Assembly</li>
-            <li><code>AG-ENG-D15</code> 1.5L Diesel Engine Assembly</li>
-            <li><code>AG-TRANS-MT5</code> 5-Speed Manual Gearbox</li>
-            <li><code>AG-COCKPIT</code> Cockpit / IP Module</li>
-            <li><code>AG-AXLE-FR</code> Front Axle &amp; Suspension</li>
-            <li><code>AG-BRAKE-SYS</code> Brake System Kit</li>
-            <li><code>AG-SUSP-RR</code> Rear Suspension Kit</li>
-            <li><code>AG-BODY-SHL</code> Body-in-White Shell</li>
-            <li><code>AG-LIGHT-KIT</code> Lighting &amp; Signal Kit</li>
-            <li><code>AG-CHASSIS-L</code> Ladder Chassis Frame</li>
-            <li><code>AG-ELEC-PWR</code> Vehicle Electrical Kit</li>
-            <li><code>AG-PTRAIN-EV</code> EV Powertrain Module</li>
-            <li><code>AG-BATT-PK35</code> 35 kWh Battery Pack</li>
-            <li><code>AG-MOTOR-EV</code> EV Traction Motor Assembly</li>
-          </ul>
-        </div>
-        <div class="ds-bom-arrow">→</div>
-        <div class="ds-bom-level">
-          <div class="ds-bom-head"><span class="ds-lvl">Level 2</span><b>ROH</b><span class="ds-lvl-n">28 bought-in components</span></div>
-          <ul>
-            <li><code>RM-CAST-BLK</code> Engine Block Casting</li>
-            <li><code>RM-CAST-HEAD</code> Cylinder Head Casting</li>
-            <li><code>RM-FORG-CRANK</code> Crankshaft Forging</li>
-            <li><code>RM-PISTON-D</code> Piston &amp; Ring Kit</li>
-            <li><code>RM-ECU-ENG</code> Engine Management ECU <span class="ds-flag crit">critical part</span></li>
-            <li><code>RM-CELL-LFP</code> LFP Cell Module Set 35kWh <span class="ds-flag crit">critical part</span></li>
-            <li><code>RM-SEAT-FAB</code> Seat Set, Fabric 5-seat <span class="ds-flag crit">critical part</span></li>
-            <li><code>RM-ECU-BODY</code> Body Control ECU <span class="ds-flag crit">critical part</span></li>
-            <li><code>RM-TYRE-R16</code> Radial Tyre 215/75 R16</li>
-            <li><code>RM-DASH-MOLD</code> Dashboard Moulding Set</li>
-            <li><code>RM-TRIM-DOOR</code> Door Trim Panel Set</li>
-            <li><code>RM-BUMPER-FR</code> Bumper Fascia Set</li>
-            <li><code>RM-WSHIELD</code> Windshield, Laminated</li>
-            <li><code>RM-CHRGR-OBC</code> On-board Charger 7.2kW</li>
-            <li><code>RM-INV-DCDC</code> DC-DC Converter 3kW</li>
-            <li><code>RM-COOL-EVPK</code> Battery Coolant Loop Kit</li>
-            <li><code>RM-ALTNR-12V</code> Alternator 12V 90A</li>
-            <li><code>RM-INFO-DISP</code> Infotainment Display 9in</li>
-            <li><code>RM-LAMP-LED</code> LED Headlamp Unit</li>
-            <li><code>RM-SENS-O2</code> O2 / Lambda Sensor</li>
-            <li><code>RM-BRG-WHL</code> Wheel Hub Bearing</li>
-            <li><code>RM-FILTER-OIL</code> Oil Filter Element</li>
-            <li><code>RM-CNG-KIT</code> CNG Retrofit Kit</li>
-            <li><code>RM-FASTNR-M10</code> Chassis Fastener Kit M10</li>
-            <li><code>RM-BOLT-M8</code> Std Bolt Kit M8</li>
-            <li><code>RM-CLAMP-HOSE</code> Coolant Hose Clamp Set</li>
-            <li><code>RM-BELT-DRV</code> Accessory Drive Belt</li>
-            <li><code>RM-BADGE-CHR</code> Chrome Badge &amp; Decal Set</li>
-          </ul>
-        </div>
-      </div>
-      <div class="ds-facts">
-        <div class="ds-fact"><b>2 plants</b><span>Chakan 1000 assembles; Nashik 1100 holds depot stock and can supply by transfer</span></div>
-        <div class="ds-fact"><b>7 vendors</b><span>Kolhapur, Coimbatore, Rajkot, Noida, Ludhiana, Gurugram, Aurangabad</span></div>
-        <div class="ds-fact"><b>5 customers</b><span>dealer groups and fleet buyers across Pune, Chennai, Bengaluru, Indore, Hosur</span></div>
-        <div class="ds-fact"><b>Weekly cadence</b><span>six weekly dispatch schedule lines per order; production covers weeks 0–1, planned orders weeks 2–5</span></div>
-      </div>
-    </section>
-
-    <!-- ---------- 5. use cases ---------- -->
-    <section class="ds-section">
-      <span class="eyebrow">Section 05 · Use cases</span>
-      <h2 class="ds-h2">Eleven planning situations, deliberately seeded</h2>
-      <p class="ds-sub">
-        Each purchased material is tagged with a scenario, and the generator then builds the
-        stock, orders and purchase documents that <i>produce</i> that situation naturally.
-        The exceptions are never written directly — they fall out of the MRP run because the
-        underlying numbers genuinely don't work. Each one demands a different decision,
-        which is the real test of the agent.
-      </p>
-      <div class="ds-cases">
-
-        <article class="ds-case">
-          <header><h3>Late purchase order</h3><span class="ds-exc">exc 10</span></header>
-          <p class="ds-case-mat">Dashboard mouldings, door trim, bumper fascias — vendor V003</p>
-          <p>The PO exists and the quantity is right, but the schedule line lands about two
-             weeks after the plant needs the parts. MRP asks to reschedule the receipt
-             <i>in</i>. The decision is whether to push the vendor, re-source, or let the
-             build slip.</p>
-        </article>
-
-        <article class="ds-case">
-          <header><h3>Lead time that doesn't match reality</h3><span class="ds-exc">exc 07</span></header>
-          <p class="ds-case-mat">Engine block &amp; cylinder head castings, crankshaft forgings, O2 sensors</p>
-          <p>The master record says 7 days. Five goods receipts in <code>EKBE</code> say
-             22–26. Every plan built on that field has been quietly optimistic for months,
-             and the current PO is already overdue. The fix is master data, not expediting.</p>
-        </article>
-
-        <article class="ds-case">
-          <header><h3>Stale safety stock</h3><span class="ds-exc">exc 96</span></header>
-          <p class="ds-case-mat">Chassis fastener kit M10</p>
-          <p>A legacy safety stock roughly five times weekly demand keeps firing
-             below-safety-stock alerts on a part that is not actually short. Phantom
-             shortages that burn planner attention every single day.</p>
-        </article>
-
-        <article class="ds-case">
-          <header><h3>Overstock from an inflated buffer</h3><span class="ds-exc">exc 20 + 96</span></header>
-          <p class="ds-case-mat">Oil filter elements</p>
-          <p>The same inflated buffer already caused a surplus PO nobody needs. MRP proposes
-             cancelling it. This is the cash-release case — the recommendation is to stop
-             buying, not to buy.</p>
-        </article>
-
-        <article class="ds-case">
-          <header><h3>Stock in the wrong plant</h3><span class="ds-exc">exc 10 · line-down risk</span></header>
-          <p class="ds-case-mat">Engine management ECU — critical part</p>
-          <p>Chakan runs out while Nashik sits on six weeks of cover. A 21-day replenishment
-             lead time makes buying useless. The right answer is a stock transport order
-             between plants, which only shows up if you look across both.</p>
-        </article>
-
-        <article class="ds-case">
-          <header><h3>Planned order already overdue</h3><span class="ds-exc">exc 05 / 06</span></header>
-          <p class="ds-case-mat">Coolant hose clamps, accessory drive belts</p>
-          <p>The order start date has slipped into the past — nobody converted it. Cheap
-             parts, trivially fixable, and perfectly capable of stopping a line. Backlog
-             execution rather than a planning failure.</p>
-        </article>
-
-        <article class="ds-case">
-          <header><h3>Quality-blocked stock</h3><span class="ds-exc">releasable</span></header>
-          <p class="ds-case-mat">Seat sets, fabric 5-seat — critical part</p>
-          <p>The plant is short, and a receipt lot large enough to bridge the gap is sitting
-             in blocked stock after failing incoming inspection. The material exists, on
-             site. The decision belongs to Quality, not Purchasing — and the agent has to
-             route it there.</p>
-        </article>
-
-        <article class="ds-case">
-          <header><h3>Gap below minimum order quantity</h3><span class="ds-exc">MOQ constraint</span></header>
-          <p class="ds-case-mat">LFP cell module set 35kWh — critical part</p>
-          <p>The remaining gap is smaller than the supplier's minimum order quantity of 500
-             with a rounding value of 100. You cannot order what you need; you must order
-             what the contract allows, and carry the rest.</p>
-        </article>
-
-        <article class="ds-case">
-          <header><h3>Dual sourcing</h3><span class="ds-exc">vendor choice</span></header>
-          <p class="ds-case-mat">Radial tyres 215/75 R16</p>
-          <p>Two vendors appear in receipt history. The incumbent runs 8–12 days late every
-             time; the alternate has never missed. Nothing in the master data says so — the
-             evidence exists only in the goods-receipt trail.</p>
-        </article>
-
-        <article class="ds-case">
-          <header><h3>Demand that disappeared</h3><span class="ds-exc">exc 20</span></header>
-          <p class="ds-case-mat">CNG retrofit kits</p>
-          <p>A 300-unit fleet order was cancelled with rejection reason 52. The purchase
-             order raised to cover it is still open and still inbound. The demand is gone;
-             the commitment isn't.</p>
-        </article>
-
-        <article class="ds-case">
-          <header><h3>Coverage not provided by the plan</h3><span class="ds-exc">exc 40</span></header>
-          <p class="ds-case-mat">Across the aggregate and vehicle levels</p>
-          <p>The most common exception in the dataset. Demand exists in the horizon with no
-             matching supply element at all — the baseline gap MRP expects a planner to
-             close, and the volume that makes prioritisation the actual problem.</p>
-        </article>
-
-      </div>
-      <p class="ds-note">
-        A twelfth pattern runs underneath all of them: <b>normal</b>. Most materials are
-        given a clean just-in-time schedule that keeps projected stock above its buffer and
-        raises nothing. If everything alarmed, nothing would be a signal.
-      </p>
-    </section>
-
-    <!-- ---------- 6. realism ---------- -->
-    <section class="ds-section">
-      <span class="eyebrow">Section 06 · Fidelity</span>
-      <h2 class="ds-h2">Why it behaves like a real system</h2>
-      <p class="ds-sub">
-        Synthetic data usually fails in a specific way: it is too tidy. Every field agrees
-        with every other field, so there is nothing to diagnose. These are the deliberate
-        choices that make this dataset argue with itself the way a real ERP does.
-      </p>
-      <div class="ds-real">
-        <article class="ds-real-item">
-          <h4>Master data disagrees with history</h4>
-          <p><code>MARC-PLIFZ</code> says 7 days. The <code>EKBE</code> receipts say 22–26.
-             In a real system nobody updates the planned delivery time when a supplier
-             drifts, so the disagreement is the norm, not a data error. Finding it requires
-             joining two tables no planner joins by hand.</p>
-        </article>
-        <article class="ds-real-item">
-          <h4>Old decisions are still in the data</h4>
-          <p>Safety stock set years ago at five times weekly demand. A surplus PO bought
-             against an order that has since been cancelled. Nothing cleans itself up; the
-             residue of past decisions is most of what a planner is actually looking at.</p>
-        </article>
-        <article class="ds-real-item">
-          <h4>Stock is not one number</h4>
-          <p><code>MARD</code> splits unrestricted, in-inspection and blocked stock
-             separately. A plant can be short of a part while holding 2,806 units of it in
-             blocked stock. Aggregate the columns and you lose the entire decision.</p>
-        </article>
-        <article class="ds-real-item">
-          <h4>Exceptions are derived, never authored</h4>
-          <p>The generator seeds <i>situations</i> — a late schedule line, an inflated
-             buffer, a slipped start date. A real net-requirements engine then walks the
-             horizon and emits the exceptions. Change any input and the exceptions change
-             with it, which is why the demo can't be gamed.</p>
-        </article>
-        <article class="ds-real-item">
-          <h4>Cheap parts stop lines</h4>
-          <p>A ₹18 hose clamp and a ₹46,000 cell module carry the same power to halt
-             assembly. Value ranks nothing on its own — which is exactly why the pilot's
-             governance is approval-only rather than threshold-based.</p>
-        </article>
-        <article class="ds-real-item">
-          <h4>Demand is committed, not forecast</h4>
-          <p>Sales orders carry real customers, PO references, net prices in INR and six
-             weekly schedule lines with confirmed quantities. Two EV models run
-             make-to-order with individual requirements, so their reservations peg to a
-             specific sales order the way strategy 20 behaves in SAP.</p>
-        </article>
-        <article class="ds-real-item">
-          <h4>Documents carry real numbering</h4>
-          <p>POs in the <code>45000001xx</code> range, closed history at
-             <code>45000009xx</code>, sales orders at <code>00090000xx</code>, production
-             orders, planned orders and reservation numbers each in their own band —
-             zero-padded to SAP widths.</p>
-        </article>
-        <article class="ds-real-item">
-          <h4>Deterministic, so results are arguable</h4>
-          <p>A single seed. Same inputs, same 2,700 rows, same exceptions, every time. You
-             can point at a number, press <b>Reset demo</b>, and get the same number back —
-             which is the difference between a demo and a story.</p>
-        </article>
-      </div>
-    </section>
-
-    <!-- ---------- 7. sample rows ---------- -->
-    <section class="ds-section">
-      <span class="eyebrow">Section 07 · Evidence</span>
-      <h2 class="ds-h2">What the rows actually look like</h2>
-      <p class="ds-sub">
-        Real rows from a fresh generation, unedited. Dates are stored in SAP
-        <code>YYYYMMDD</code> character format.
-      </p>
-
-      <div class="ds-sample">
-        <div class="ds-sample-head">
-          <h4><code>MARC</code> — the plant view, where planning goes wrong</h4>
-          <span>the three fields the agent argues with: safety stock, lead time, minimum order quantity</span>
-        </div>
-        <div class="grid-wrap">
-          <table class="grid mono ds-grid">
-            <thead><tr><th>MATNR</th><th>WERKS</th><th>DISMM</th><th class="r">EISBE</th><th class="r">PLIFZ</th><th class="r">BSTMI</th><th class="r">BSTRF</th><th>KZKRI</th></tr></thead>
-            <tbody>
-              <tr><td>RM-ECU-ENG</td><td>1000</td><td>PD</td><td class="r">0</td><td class="r">21</td><td class="r">0</td><td class="r">1</td><td>X</td></tr>
-              <tr><td>RM-ECU-ENG</td><td>1100</td><td>ND</td><td class="r">0</td><td class="r">21</td><td class="r">0</td><td class="r">1</td><td></td></tr>
-              <tr><td>RM-CELL-LFP</td><td>1000</td><td>PD</td><td class="r">74</td><td class="r">21</td><td class="r">500</td><td class="r">100</td><td>X</td></tr>
-              <tr><td>RM-FASTNR-M10</td><td>1000</td><td>PD</td><td class="r warn-cell">8967</td><td class="r">9</td><td class="r">0</td><td class="r">1</td><td></td></tr>
-            </tbody>
-          </table>
-        </div>
-        <p class="ds-sample-note">
-          The ECU exists in both plants, but Nashik is <code>DISMM = ND</code> — not
-          MRP-planned. Its stock is invisible to a single-plant run, which is the whole
-          reason the transfer opportunity goes unnoticed. And 8,967 units of safety stock on
-          a fastener kit is the stale buffer, sitting in plain sight.
-        </p>
-      </div>
-
-      <div class="ds-sample">
-        <div class="ds-sample-head">
-          <h4><code>EKET</code> vs <code>EKBE</code> — promised date against actual receipt</h4>
-          <span>engine block casting, vendor V001, five closed POs and one open</span>
-        </div>
-        <div class="grid-wrap">
-          <table class="grid mono ds-grid">
-            <thead><tr><th>EBELN</th><th class="r">PLIFZ</th><th>EINDT <span class="ds-col-note">promised</span></th><th>BUDAT <span class="ds-col-note">received</span></th><th class="r">Days late</th><th class="r">MENGE</th></tr></thead>
-            <tbody>
-              <tr><td>4500000901</td><td class="r">7</td><td>20260404</td><td>20260419</td><td class="r neg">+15</td><td class="r">3147</td></tr>
-              <tr><td>4500000902</td><td class="r">7</td><td>20260501</td><td>20260516</td><td class="r neg">+15</td><td class="r">3147</td></tr>
-              <tr><td>4500000903</td><td class="r">7</td><td>20260528</td><td>20260614</td><td class="r neg">+17</td><td class="r">3147</td></tr>
-              <tr><td>4500000904</td><td class="r">7</td><td>20260625</td><td>20260711</td><td class="r neg">+16</td><td class="r">3147</td></tr>
-              <tr><td>4500000905</td><td class="r">7</td><td>20260720</td><td>20260805</td><td class="r neg">+16</td><td class="r">3147</td></tr>
-              <tr class="ds-open-row"><td>4500000101</td><td class="r">7</td><td>20260806</td><td>—</td><td class="r">open</td><td class="r">5790</td></tr>
-            </tbody>
-          </table>
-        </div>
-        <p class="ds-sample-note">
-          Five receipts, never once inside the planned delivery time, averaging 15.8 days
-          late against a field that still says 7. The open PO on the last line was scheduled
-          using that same 7 — so it is already late and nobody has noticed.
-        </p>
-      </div>
-
-      <div class="ds-sample">
-        <div class="ds-sample-head">
-          <h4><code>MDTB</code> — the MRP list the agent reads</h4>
-          <span>engine management ECU at Chakan, exactly as MD04 would render it</span>
-        </div>
-        <div class="grid-wrap">
-          <table class="grid mono ds-grid">
-            <thead><tr><th>DAT00</th><th>DELKZ</th><th>Element</th><th>DELNR</th><th class="r">MNG01</th><th class="r">MNG02 <span class="ds-col-note">available</span></th><th>AUSNR</th></tr></thead>
-            <tbody>
-              <tr><td>20260809</td><td>WB</td><td>Plant stock</td><td></td><td class="r">447</td><td class="r">447</td><td></td></tr>
-              <tr><td>20260809</td><td>SB</td><td>Dependent reservation</td><td>0000500061</td><td class="r">−952</td><td class="r neg">−505</td><td></td></tr>
-              <tr><td>20260824</td><td>SB</td><td>Dependent reservation</td><td>0000500062</td><td class="r">−680</td><td class="r neg">−1185</td><td></td></tr>
-              <tr><td>20260824</td><td>SB</td><td>Dependent reservation</td><td>0000500066</td><td class="r">−760</td><td class="r neg">−1945</td><td></td></tr>
-              <tr><td>20260831</td><td>SB</td><td>Dependent reservation</td><td>0000500063</td><td class="r">−680</td><td class="r neg">−2625</td><td></td></tr>
-              <tr><td>20260907</td><td>SB</td><td>Dependent reservation</td><td>0000500064</td><td class="r">−680</td><td class="r neg">−4065</td><td></td></tr>
-              <tr><td>20260908</td><td>BE</td><td>PO schedule line</td><td>4500000106</td><td class="r">6825</td><td class="r">2000</td><td class="exc-cell">10</td></tr>
-            </tbody>
-          </table>
-        </div>
-        <p class="ds-sample-note">
-          The running available quantity goes negative on day one and stays there for a
-          month before the purchase order lands. Exception <b>10</b> on that receipt is MRP
-          saying: bring this forward. It can't be brought forward — the lead time is 21 days
-          — which is precisely why the answer is a transfer from Nashik instead.
-        </p>
-      </div>
-    </section>
-
-    <footer class="ds-foot">
-      <div>
-        <b>Generated by</b> <code>backend/generate_dataset.py</code> ·
-        <b>schema</b> <code>backend/sap_schema.py</code> ·
-        <b>MRP engine</b> <code>backend/mrp_engine.py</code>
-      </div>
-      <button class="btn" data-open-view="inventory">Back to the decision center ›</button>
-    </footer>
-
-  </main>
-</div><!-- /view-dataset -->
-
-<!-- ============ MD04 modal ============ -->
-<dialog id="md04-modal" class="modal">
-  <div class="modal-head">
-    <div>
-      <div class="modal-title" id="md04-title">MD04</div>
-      <div class="modal-sub" id="md04-sub"></div>
-    </div>
-    <button class="btn btn-ghost" data-close>Close</button>
+    </main>
   </div>
-  <div class="modal-toolbar">
-    <span class="toolbar-label">Show actual dates for</span>
-    <span class="viewtoggle horizon-toggle" id="md04-horizons" role="group" aria-label="Material projection horizon">
-      <button class="vt-btn" data-md04-horizon="7">Next 7 days</button>
-      <button class="vt-btn active" data-md04-horizon="30">Next 30 days</button>
-      <button class="vt-btn" data-md04-horizon="60">Next 60 days</button>
-    </span>
-    <strong id="md04-date-range"></strong>
-  </div>
-  <div class="material-insights" id="md04-insights"></div>
-  <div class="chart-slot" id="md04-chart"></div>
-  <div class="grid-wrap">
-    <table class="grid mono" id="md04-table">
-      <thead><tr><th>Date</th><th>What it is</th><th>Used for / demand source</th><th>Reference</th><th>Needed by</th>
-        <th>Alert</th><th class="r">Qty in/out</th><th class="r">Projected stock</th></tr></thead>
-      <tbody></tbody>
-    </table>
-  </div>
-</dialog>
 
-<!-- ============ edit-before-approve modal ============ -->
-<dialog id="edit-modal" class="modal">
-  <div class="modal-head">
-    <div>
-      <div class="modal-title">Adjust before approving</div>
-      <div class="modal-sub" id="edit-sub"></div>
-    </div>
-    <button class="btn btn-ghost" data-close>Cancel</button>
-  </div>
-  <div id="edit-ops"></div>
-  <div class="modal-foot">
-    <button class="btn btn-approve" id="edit-save">Approve with changes</button>
-  </div>
-</dialog>
+  <dialog class="action-dialog" id="action-dialog">
+    <form method="dialog"><button class="dialog-close" aria-label="Close">×</button></form>
+    <div id="dialog-content"></div>
+  </dialog>
 
-<!-- ============ preview-impact modal ============ -->
-<dialog id="preview-modal" class="modal">
-  <div class="modal-head">
-    <div>
-      <div class="modal-title">If you approve this fix</div>
-      <div class="modal-sub" id="preview-sub"></div>
-    </div>
-    <button class="btn btn-ghost" data-close>Close</button>
-  </div>
-  <div id="preview-body"></div>
-  <div class="modal-foot split">
-    <span class="hint">Simulation only — nothing changes until you approve.</span>
-    <button class="btn btn-approve" id="preview-approve">Approve fix</button>
-  </div>
-</dialog>
-
-<script src="/static/app.js"></script>
+  <div class="toast-region" id="toast-region" aria-live="polite"></div>
+  <script src="/static/app.js?v=5"></script>
 </body>
 </html>

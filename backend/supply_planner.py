@@ -364,6 +364,120 @@ def undo_rec(conn, rec_id: str, actor: str) -> None:
 
 
 # ==========================================================================
+# AI purchase-order draft (material workbench)
+# ==========================================================================
+
+def draft_po(conn, matnr: str) -> dict:
+    """AI-drafted purchase order for one material: reliability-picked vendor,
+    lead time from receipt history, and a quantity that restores the plan
+    target. If the planner already holds an open buy recommendation the draft
+    reuses it (releasing then keeps one audit trail)."""
+    ensure_table(conn)
+    name = agent.maktx(conn, matnr)
+    marc = db.one(conn, "SELECT * FROM MARC WHERE MATNR=? AND WERKS=?",
+                  (matnr, PLANT))
+    if not marc:
+        raise ValueError(f"{matnr} is not planned at plant {PLANT}")
+    if marc.get("BESKZ") != "F":
+        raise ValueError(f"{name} is produced in-house — a purchase order "
+                         "cannot cover it; use a production or transfer action")
+    existing = db.one(conn, "SELECT * FROM ZSPLAN WHERE MATNR=? AND RTYPE='buy' "
+                            "AND STATUS='open'", (matnr,))
+    today = date.today()
+    if existing:
+        rec = public_rec(existing)
+        return {
+            "matnr": matnr, "mat_name": name, "meins": rec["meins"],
+            "rec_id": rec["rec_id"], "lifnr": rec["lifnr"],
+            "lifnr_name": agent.vendor_name(conn, rec["lifnr"]) if rec["lifnr"] else "",
+            "qty": rec["qty"], "target_qty": rec["target_qty"],
+            "leadtime_days": rec["leadtime_days"], "leadtime_note": rec["leadtime_note"],
+            "need_by": rec["need_by"],
+            "eindt": next((op.get("eindt") for op in rec["ops"] if op.get("eindt")),
+                          db.dats(today + timedelta(days=int(rec["leadtime_days"] or 0)))),
+            "unit_price": agent.price_of(conn, matnr, PLANT),
+            "value_inr": rec["value_inr"], "rationale": rec["rationale"],
+            "source": "supply_planner",
+        }
+    # ad-hoc draft: same policy logic as the planner, computed on demand
+    res = mrp_engine.run_mrp(conn, materials=[(matnr, PLANT)], today=today,
+                             persist=False)[(matnr, PLANT)]
+    weekly = res["weekly_demand"]
+    daily_dem = weekly / 7 if weekly else 0
+    eisbe = marc.get("EISBE") or 0
+    stale = weekly > 0 and eisbe > 2.5 * weekly
+    target = eisbe if eisbe > 0 and not stale else round(DOC_DEM_DAYS * daily_dem, 1)
+    walk = _phys_walk(res) or [(db.dats(today), res["stock"])]
+    min_bal = min(b for _, b in walk)
+    breach = next(((d, b) for d, b in walk if b < target or b < 0), None)
+    shortfall = max(target - min_bal, -min_bal, 0.0)
+    qty = math.ceil(max(shortfall, LOT_ROUND) / LOT_ROUND) * LOT_ROUND
+    moq_note = ""
+    bstmi, bstrf = marc.get("BSTMI") or 0, marc.get("BSTRF") or 1
+    if bstmi and qty < bstmi:
+        moq_note = f" Supplier minimum order is {bstmi:,.0f}, so the draft is topped up."
+        qty = float(bstmi)
+    if bstrf > 1 and qty % bstrf:
+        qty = math.ceil(qty / bstrf) * bstrf
+    lifnr, lt, lt_note = choose_vendor(conn, matnr, marc.get("PLIFZ") or 0)
+    need_by = breach[0] if breach else db.dats(today + timedelta(days=int(lt)))
+    eindt = db.dats(max(today + timedelta(days=int(lt)), db.from_dats(need_by)))
+    price = agent.price_of(conn, matnr, PLANT)
+    rationale = ((f"Projected stock falls to {min_bal:,.0f} against a target of "
+                  f"{target:,.0f} by {db.pretty(need_by)}. Buying {qty:,.0f} from "
+                  f"{agent.vendor_name(conn, lifnr) if lifnr else 'the usual supplier'} "
+                  f"restores the buffer.{moq_note}")
+                 if breach else
+                 (f"No shortage inside the 60-day plan (stock bottoms out at "
+                  f"{min_bal:,.0f} vs target {target:,.0f}). This draft adds "
+                  f"{qty:,.0f} of forward cover — adjust the quantity before "
+                  f"releasing.{moq_note}"))
+    return {
+        "matnr": matnr, "mat_name": name, "meins": res.get("meins") or
+        (db.one(conn, "SELECT MEINS FROM MARA WHERE MATNR=?", (matnr,)) or {}).get("MEINS", ""),
+        "rec_id": "", "lifnr": lifnr,
+        "lifnr_name": agent.vendor_name(conn, lifnr) if lifnr else "",
+        "qty": qty, "target_qty": target, "leadtime_days": lt,
+        "leadtime_note": lt_note, "need_by": need_by, "eindt": eindt,
+        "unit_price": price, "value_inr": round(qty * price, 2),
+        "rationale": rationale, "source": "ai_draft",
+    }
+
+
+def create_po_from_draft(conn, matnr: str, actor: str, qty: float,
+                         eindt: str | None = None) -> dict:
+    """Create the drafted PO through the governed path: materialise a ZSPLAN
+    buy recommendation (audit trail, undo, hub visibility) and release it."""
+    if not qty or qty <= 0:
+        raise ValueError("quantity must be positive")
+    draft = draft_po(conn, matnr)
+    eindt = eindt or draft["eindt"]
+    if draft["rec_id"]:
+        return {"rec_id": draft["rec_id"],
+                **release_rec(conn, draft["rec_id"], actor, qty, eindt)}
+    r = db.one(conn, "SELECT MAX(CAST(SUBSTR(REC_ID, 3) AS INTEGER)) AS M FROM ZSPLAN")
+    rec_id = f"SP{(r['M'] or 0) + 1:03d}"
+    ops = [{"bapi": "BAPI_PO_CREATE1", "op": "create_po", "matnr": matnr,
+            "qty": float(qty), "lifnr": draft["lifnr"], "werks": PLANT,
+            "netpr": draft["unit_price"], "plifz": draft["leadtime_days"],
+            "eindt": eindt}]
+    db.insert(conn, "ZSPLAN", {
+        "REC_ID": rec_id, "RTYPE": "buy", "MATNR": matnr, "MEINS": draft["meins"],
+        "POLICY": "manual_draft", "TARGET_QTY": draft["target_qty"],
+        "LIFNR": draft["lifnr"], "FROM_WERKS": "", "QTY": float(qty),
+        "NEED_BY": draft["need_by"], "ORDER_BY": db.dats(date.today()),
+        "LEADTIME_DAYS": draft["leadtime_days"],
+        "LEADTIME_NOTE": draft["leadtime_note"],
+        "VALUE_INR": round(qty * draft["unit_price"], 2),
+        "RATIONALE": f"AI-drafted from the material workbench. {draft['rationale']}",
+        "OPS": json.dumps(ops), "STATUS": "open", "DOC": "", "BEFORE_IMAGE": "",
+        "VERIFIED": "", "VERIFY_NOTE": "", "REJECT_REASON": "", "ACTOR": "",
+        "CREATED_AT": agent.now_ts(), "UPDATED_AT": agent.now_ts()})
+    conn.commit()
+    return {"rec_id": rec_id, **release_rec(conn, rec_id, actor, qty, eindt)}
+
+
+# ==========================================================================
 # state readers
 # ==========================================================================
 
