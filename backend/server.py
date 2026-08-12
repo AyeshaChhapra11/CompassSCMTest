@@ -46,7 +46,7 @@ def _ensure_asns(conn):
     if db.one(conn, "SELECT COUNT(*) AS N FROM ZASN")["N"]:
         return
     today = date.today()
-    horizon = db.dats(today + timedelta(days=21))
+    horizon = db.dats(today + timedelta(days=28))
     lines = db.rows(conn, """
         SELECT p.MATNR, p.EBELN, p.EBELP, e.EINDT,
                (e.MENGE - IFNULL(e.WEMNG, 0)) AS QTY
@@ -54,11 +54,12 @@ def _ensure_asns(conn):
         WHERE p.WERKS=? AND IFNULL(p.LOEKZ,'')='' AND IFNULL(p.ELIKZ,'')=''
           AND (e.MENGE - IFNULL(e.WEMNG, 0)) > 0 AND e.EINDT <= ?
         ORDER BY p.MATNR, e.EINDT""", (agent.PLANT, horizon))
-    seen, n = set(), 0
+    seen: dict[str, int] = {}
+    n = 0
     for line in lines:
-        if line["MATNR"] in seen:
+        if seen.get(line["MATNR"], 0) >= 2:
             continue
-        seen.add(line["MATNR"])
+        seen[line["MATNR"]] = seen.get(line["MATNR"], 0) + 1
         n += 1
         # deterministic 1-3 day early arrival and carrier pick (no randomness)
         key = sum(ord(c) for c in f"{line['EBELN']}{line['EBELP']}")
@@ -1638,22 +1639,109 @@ def _material_bom(conn, matnr: str, werks: str = agent.PLANT) -> dict:
             out.append(node)
         return out
 
+    def where_used(child: str, depth: int, path: frozenset) -> list[dict]:
+        """Upward hierarchy: every BOM parent of `child`, recursively to FERT."""
+        if depth > 4:
+            return []
+        rows = db.rows(conn, """SELECT m.MATNR, s.MENGE, a.MTART FROM MAST m
+            JOIN STPO s ON s.STLNR=m.STLNR JOIN MARA a ON a.MATNR=m.MATNR
+            WHERE m.WERKS=? AND s.IDNRK=? ORDER BY a.MTART, m.MATNR""",
+                       (werks, child))
+        out = []
+        for r in rows:
+            parent = r["MATNR"]
+            if parent in path:
+                continue
+            node = {"matnr": parent, "name": agent.maktx(conn, parent),
+                    "mtart": r["MTART"], "qty_per": round(r["MENGE"] or 0, 3),
+                    "children": []}
+            if r["MTART"] == "FERT":
+                demand = db.one(conn, """SELECT SUM(e.WMENG) AS Q FROM VBEP e
+                    JOIN VBAP p ON p.VBELN=e.VBELN AND p.POSNR=e.POSNR
+                    WHERE p.MATNR=? AND IFNULL(p.ABGRU,'')=''""", (parent,))
+                node["weekly_build"] = round((demand["Q"] or 0) / 6, 1) \
+                    if demand else 0
+            else:
+                node["children"] = where_used(parent, depth + 1, path | {parent})
+            out.append(node)
+        return out
+
     parents = db.rows(conn, """SELECT m.MATNR, s.MENGE, a.MTART FROM MAST m
         JOIN STPO s ON s.STLNR=m.STLNR JOIN MARA a ON a.MATNR=m.MATNR
         WHERE m.WERKS=? AND s.IDNRK=? ORDER BY a.MTART, m.MATNR""", (werks, matnr))
     return {
         "components": explode(matnr, 0, frozenset()),
+        "where_used": where_used(matnr, 0, frozenset({matnr})),
         "parents": [{"matnr": p["MATNR"], "name": agent.maktx(conn, p["MATNR"]),
                      "mtart": p["MTART"], "qty_per": round(p["MENGE"] or 0, 3)}
                     for p in parents],
     }
 
 
+def _production_plan_vs_actual(conn, matnr: str, werks: str,
+                               marc: dict) -> dict | None:
+    """Plan adherence for in-house materials: promised production-order finish
+    (AFKO.GLTRP) versus the actual completion posting (AFPO.LTRMI)."""
+    closed = db.rows(conn, """SELECT k.AUFNR, k.GSTRP, k.GLTRP, p.PSMNG,
+               p.WEMNG, p.LTRMI FROM AFKO k JOIN AFPO p ON p.AUFNR=k.AUFNR
+        WHERE k.PLNBEZ=? AND p.PWERK=? AND p.ELIKZ='X'
+          AND IFNULL(p.LTRMI,'') != '' ORDER BY p.LTRMI DESC""", (matnr, werks))
+    if not closed:
+        return None
+    receipts, deltas, cycles = [], [], []
+    qty_planned = qty_received = on_time = 0.0
+    for r in closed:
+        delta = (db.from_dats(r["LTRMI"]) - db.from_dats(r["GLTRP"])).days \
+            if r["GLTRP"] else None
+        cycle = (db.from_dats(r["LTRMI"]) - db.from_dats(r["GSTRP"])).days \
+            if r["GSTRP"] else None
+        if delta is not None:
+            deltas.append(delta)
+            if delta <= 0:
+                on_time += 1
+        if cycle is not None:
+            cycles.append(cycle)
+        qty_planned += r["PSMNG"] or 0
+        qty_received += r["WEMNG"] or 0
+        receipts.append({
+            "ebeln": r["AUFNR"], "lifnr": werks,
+            "supplier": "Chakan in-house assembly",
+            "ordered": r["GSTRP"] or "", "promised": r["GLTRP"] or "",
+            "received": r["LTRMI"], "delta_days": delta, "lead_days": cycle,
+            "qty_planned": round(r["PSMNG"] or 0, 1),
+            "qty_received": round(r["WEMNG"] or 0, 1)})
+    dzeit = float(marc.get("DZEIT") or 0)
+    actual = statistics.median(cycles) if cycles else None
+    line = {
+        "lifnr": werks, "supplier": "Chakan in-house assembly",
+        "receipts": len(receipts), "planned_days": dzeit,
+        "actual_days": round(actual, 1) if actual is not None else None,
+        "variance_days": round(actual - dzeit, 1)
+        if actual is not None and dzeit else None,
+        "on_time_pct": round(100 * on_time / len(deltas)) if deltas else None,
+        "avg_slip_days": round(sum(deltas) / len(deltas), 1) if deltas else None,
+        "qty_planned": round(qty_planned, 1),
+        "qty_received": round(qty_received, 1),
+        "last_receipt": receipts[0]["received"] if receipts else ""}
+    summary = {
+        "beskz": marc.get("BESKZ", ""), "planned_days": dzeit,
+        "actual_days": line["actual_days"],
+        "on_time_pct": line["on_time_pct"], "receipts": len(receipts),
+        "qty_planned": round(qty_planned, 1),
+        "qty_received": round(qty_received, 1),
+        "fill_pct": round(100 * qty_received / qty_planned)
+        if qty_planned else None,
+    }
+    return {"mode": "production", "summary": summary, "suppliers": [line],
+            "receipts": receipts[:14]}
+
+
 def _plan_vs_actual(conn, matnr: str, werks: str = agent.PLANT) -> dict:
     """Supplier promise-keeping for one material: EKET planned dates and
-    quantities versus EKBE goods-receipt reality, per supplier and per receipt."""
-    marc = db.one(conn, "SELECT BESKZ, PLIFZ FROM MARC WHERE MATNR=? AND WERKS=?",
-                  (matnr, werks)) or {}
+    quantities versus EKBE goods-receipt reality, per supplier and per receipt.
+    In-house materials report production-order plan adherence instead."""
+    marc = db.one(conn, "SELECT BESKZ, PLIFZ, DZEIT FROM MARC "
+                        "WHERE MATNR=? AND WERKS=?", (matnr, werks)) or {}
     planned_days = float(marc.get("PLIFZ") or 0)
     recs = db.rows(conn, """
         SELECT b.EBELN, b.BUDAT, b.MENGE AS RCV, k.LIFNR, k.BEDAT,
@@ -1721,7 +1809,12 @@ def _plan_vs_actual(conn, matnr: str, werks: str = agent.PLANT) -> dict:
         "qty_received": round(qty_received, 1),
         "fill_pct": round(100 * qty_received / qty_planned) if qty_planned else None,
     }
-    return {"summary": summary, "suppliers": suppliers, "receipts": receipts[:14]}
+    if not receipts:
+        production = _production_plan_vs_actual(conn, matnr, werks, marc)
+        if production:
+            return production
+    return {"mode": "supplier", "summary": summary, "suppliers": suppliers,
+            "receipts": receipts[:14]}
 
 
 def _supply_pipeline(conn, matnr: str, werks: str, as_of: str) -> dict:

@@ -703,7 +703,8 @@ function renderMaterialOptions() {
 }
 
 function selectedInventoryRow() {
-  return app.data.inventory.rows.find((row) => row.matnr === app.selectedMaterial) || app.data.inventory.rows[0];
+  const rows = app.data?.inventory?.rows || [];
+  return rows.find((row) => row.matnr === app.selectedMaterial) || rows[0];
 }
 
 async function loadMaterial(matnr, quiet = false) {
@@ -882,25 +883,20 @@ function renderBomTab(row, md) {
       bom.components.length ? "Direct BOM lines — full tree in the structure below" : "Purchased part — nothing below it"),
   ].join("");
 
-  // where-used flow: this part -> assemblies -> vehicle models
-  const flowCard = $("#bom-flow").closest(".detail-card");
-  if (isVehicle) {
-    flowCard.hidden = true;
-  } else if (!bom.parents.length && !models.length) {
-    flowCard.hidden = false;
-    $("#bom-flow").innerHTML = `<div class="empty-state">This material is not consumed by any current BOM — it does not feed a vehicle today.</div>`;
-  } else {
-    flowCard.hidden = false;
-    const selfCol = `<div class="bom-col"><p class="bom-col-label">This material</p><div class="bom-flow-chip self"><strong>${escapeHtml(row.name)}</strong><small>${escapeHtml(row.matnr)} · ${escapeHtml(mtartLabel[row.mtart] || row.mtart)}</small></div></div>`;
-    const midChips = aggParents.map((p) => `<div class="bom-flow-chip"><strong>${bomLink(p.matnr, p.name)}</strong><small>${nf.format(p.qty_per)} ${escapeHtml(row.meins)} per assembly</small></div>`).join("");
-    const fertChips = fertParents.map((p) => `<div class="bom-flow-chip direct"><strong>${bomLink(p.matnr, p.name)}</strong><small>direct fit · ${nf.format(p.qty_per)} per vehicle</small></div>`).join("");
-    const modelChips = models.map((m) => `<div class="bom-flow-chip model"><strong>${bomLink(m.matnr, m.name)}</strong><small>${nf.format(m.qty_per_vehicle)} per vehicle · ${nf.format(m.weekly_build)}/wk build</small></div>`).join("");
-    const cols = [selfCol];
-    if (midChips) cols.push(`<div class="bom-col"><p class="bom-col-label">Goes into assemblies</p>${midChips}${fertChips}</div>`);
-    else if (fertChips) cols.push(`<div class="bom-col"><p class="bom-col-label">Fitted directly</p>${fertChips}</div>`);
-    if (models.length && row.mtart !== "FERT") cols.push(`<div class="bom-col"><p class="bom-col-label">Ends up in vehicles</p>${modelChips || `<div class="empty-state">No active model demand.</div>`}</div>`);
-    $("#bom-flow").innerHTML = `<div class="bom-flow-grid ${cols.length === 2 ? "two" : ""}">${cols.join(`<span class="bom-arrow">→</span>`)}</div>`;
-  }
+  // hierarchical where-used view: this material -> parent assemblies -> vehicles
+  const hierarchy = bom.where_used || [];
+  const countNodes = (nodes) => nodes.reduce((sum, n) => sum + 1 + countNodes(n.children || []), 0);
+  $("#bom-hierarchy-count").textContent = `${countNodes(hierarchy)} parent${countNodes(hierarchy) === 1 ? "" : "s"}`;
+  const renderUp = (n, depth) => `<div class="bom-node up" style="--depth:${depth}">
+      <span class="bom-qty">${nf.format(n.qty_per)}×</span>
+      <div class="bom-node-copy"><strong>${bomLink(n.matnr, n.name)}</strong><small>${escapeHtml(n.matnr)} · needs ${nf.format(n.qty_per)} of this part per unit${n.mtart === "FERT" && n.weekly_build ? ` · ${nf.format(n.weekly_build)} vehicles committed per week` : ""}</small></div>
+      <span class="mtart-badge mtart-${escapeHtml(n.mtart)}">${escapeHtml(mtartLabel[n.mtart] || n.mtart)}</span>
+    </div>${(n.children || []).map((c) => renderUp(c, depth + 1)).join("")}`;
+  $("#bom-hierarchy").innerHTML = isVehicle
+    ? `<div class="empty-state">This is a finished vehicle — the top of the BOM. Its build structure is in the component tree below.</div>`
+    : hierarchy.length
+      ? `<div class="bom-tree bom-uptree"><div class="bom-node root"><span class="bom-qty">◉</span><div class="bom-node-copy"><strong>${escapeHtml(row.name)}</strong><small>${escapeHtml(row.matnr)} · this material</small></div><span class="mtart-badge mtart-${escapeHtml(row.mtart)}">${escapeHtml(mtartLabel[row.mtart] || row.mtart)}</span></div>${hierarchy.map((n) => renderUp(n, 1)).join("")}</div>`
+      : `<div class="empty-state">This material is not consumed by any current BOM — it does not feed a vehicle today. That idle status is exactly what the Rebalance Agent's dead-stock radar tracks.</div>`;
 
   // models table
   $("#bom-models-card").hidden = !models.length;
@@ -948,21 +944,35 @@ function varianceChip(delta) {
 function renderPlanVsActual(row, md) {
   const pva = md?.plan_vs_actual;
   const s = pva?.summary || {};
-  $("#pva-receipt-count").textContent = `${s.receipts || 0} receipts`;
+  const production = pva?.mode === "production";
+  $("#pva-score-title").textContent = production ? "Assembly line scorecard" : "Supplier scorecard";
+  $("#pva-score-sub").textContent = production
+    ? "Planned in-house cycle time versus what the shop floor actually achieves."
+    : "Planned lead time in SAP versus what each supplier actually delivers.";
+  $("#pva-hist-title").textContent = production ? "Completed production orders · plan vs actual" : "Receipt history · promise vs delivery";
+  $("#pva-hist-sub").textContent = production
+    ? "Each finished order against the completion date the plan promised."
+    : "Each goods receipt against the schedule-line date the supplier committed to.";
+  $("#pva-receipt-count").textContent = `${s.receipts || 0} ${production ? "orders" : "receipts"}`;
   if (!s.receipts) {
     const note = s.beskz === "F"
       ? "No goods-receipt history yet for this material — the scorecard fills in as deliveries land."
-      : "Produced in-house at Chakan — supplier planned-vs-actual doesn't apply. Plan adherence for the build lives in the day-by-day plan.";
+      : "No completed production orders yet for this material — plan adherence fills in as the line delivers.";
     $("#pva-metrics").innerHTML = "";
     $("#pva-suppliers").innerHTML = `<div class="empty-state">${note}</div>`;
     $("#pva-head").innerHTML = "";
-    $("#pva-body").innerHTML = `<tr><td><div class="empty-state">No receipts to compare.</div></td></tr>`;
+    $("#pva-body").innerHTML = `<tr><td><div class="empty-state">Nothing to compare yet.</div></td></tr>`;
     return;
   }
   const varNote = s.actual_days != null && s.planned_days
-    ? (s.actual_days > s.planned_days ? `${nf.format(Math.round((s.actual_days - s.planned_days) * 10) / 10)} days slower than the master data plans` : "Within the planned lead time")
+    ? (s.actual_days > s.planned_days ? `${nf.format(Math.round((s.actual_days - s.planned_days) * 10) / 10)} days slower than the master data plans` : production ? "Within the planned cycle" : "Within the planned lead time")
     : "";
-  $("#pva-metrics").innerHTML = [
+  $("#pva-metrics").innerHTML = production ? [
+    metric("◷", "Planned cycle time", `${nf.format(s.planned_days)} days`, "DZEIT — in-house production time in SAP"),
+    metric("⚑", "Actual cycle time", s.actual_days == null ? "—" : `${nf.format(s.actual_days)} days`, `Median start→finish across ${s.receipts} completed orders${varNote ? ` · ${varNote}` : ""}`),
+    metric("✓", "On-schedule finishes", s.on_time_pct == null ? "—" : `${s.on_time_pct}%`, "Finished on or before the planned order finish date"),
+    metric("▤", "Quantity fill", s.fill_pct == null ? "—" : `${s.fill_pct}%`, `${nf.format(s.qty_received)} of ${nf.format(s.qty_planned)} ${row.meins} delivered to stock`),
+  ].join("") : [
     metric("◷", "Planned lead time", `${nf.format(s.planned_days)} days`, "PLIFZ — what SAP plans purchases with"),
     metric("⚑", "Actual lead time", s.actual_days == null ? "—" : `${nf.format(s.actual_days)} days`, `Median across ${s.receipts} receipts${varNote ? ` · ${varNote}` : ""}`),
     metric("✓", "On-time delivery", s.on_time_pct == null ? "—" : `${s.on_time_pct}%`, "Received on or before the promised schedule-line date"),
@@ -975,7 +985,7 @@ function renderPlanVsActual(row, md) {
     const tone = v.on_time_pct == null ? "buffer" : v.on_time_pct >= 90 ? "ok" : v.on_time_pct >= 75 ? "buffer" : "short";
     const late = v.variance_days != null && v.variance_days > 2;
     return `<div class="pva-supplier">
-      <div class="pva-supplier-id"><strong>${escapeHtml(v.supplier)}</strong><small>${escapeHtml(v.lifnr)} · ${v.receipts} receipts · last ${fmtDate(v.last_receipt)}</small></div>
+      <div class="pva-supplier-id"><strong>${escapeHtml(v.supplier)}</strong><small>${production ? `Plant ${escapeHtml(v.lifnr)} · ${v.receipts} orders` : `${escapeHtml(v.lifnr)} · ${v.receipts} receipts`} · last ${fmtDate(v.last_receipt)}</small></div>
       <div class="pva-bars">
         <div class="pva-bar-row"><span>Planned</span><div class="pva-bar"><i class="planned" style="width:${Math.round(100 * (v.planned_days || 0) / maxDays)}%"></i></div><b>${nf.format(v.planned_days)} d</b></div>
         <div class="pva-bar-row"><span>Actual</span><div class="pva-bar"><i class="actual ${late ? "late" : ""}" style="width:${Math.round(100 * (v.actual_days || 0) / maxDays)}%"></i></div><b>${v.actual_days == null ? "—" : `${nf.format(v.actual_days)} d`}</b></div>
@@ -987,7 +997,9 @@ function renderPlanVsActual(row, md) {
     </div>`;
   }).join("");
 
-  $("#pva-head").innerHTML = `<tr><th>Purchase order</th><th>Supplier</th><th>Ordered</th><th>Promised</th><th>Received</th><th>Promise kept?</th><th class="num">Qty ordered → received</th></tr>`;
+  $("#pva-head").innerHTML = production
+    ? `<tr><th>Production order</th><th>Line</th><th>Started</th><th>Planned finish</th><th>Finished</th><th>On schedule?</th><th class="num">Qty planned → delivered</th></tr>`
+    : `<tr><th>Purchase order</th><th>Supplier</th><th>Ordered</th><th>Promised</th><th>Received</th><th>Promise kept?</th><th class="num">Qty ordered → received</th></tr>`;
   $("#pva-body").innerHTML = (pva.receipts || []).map((r) => `<tr>
     <td><strong>${escapeHtml(r.ebeln)}</strong></td>
     <td><small>${escapeHtml(r.supplier)}</small></td>
@@ -1052,7 +1064,7 @@ function renderPipeline(row, md) {
 
 function drawInventoryChart(row) {
   const canvas = $("#inventory-chart");
-  if (!canvas || !$("#material-overview").classList.contains("active")) return;
+  if (!row || !canvas || !$("#material-overview").classList.contains("active")) return;
   const points = row.projection || [];
   const rect = canvas.getBoundingClientRect();
   if (!rect.width || !points.length) return;

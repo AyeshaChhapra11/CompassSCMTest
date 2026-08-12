@@ -43,7 +43,7 @@ def test_seeded_rejected_receipts(readonly_conn):
     assert all(r["SHKZG"] == "H" and r["BEWTP"] == "Q" for r in rows)
     # returns must not pollute the OTD/lead-time stats (they filter BEWTP='E')
     stats = supply_planner.vendor_stats(readonly_conn, matnr)
-    assert sum(s["n"] for s in stats.values()) == 5
+    assert sum(s["n"] for s in stats.values()) == 8   # one per HIST_OFFSETS entry
 
 
 # ---------------------------------------------------------------- detection

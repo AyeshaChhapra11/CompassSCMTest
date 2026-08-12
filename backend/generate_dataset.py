@@ -615,12 +615,27 @@ def main(db_path: str | None = None, today: date | None = None) -> None:
                                      "STLFX": "", "KNTTP": ""})
             seeded[matnr] = {"scen": scen, "plnum": plnum, "qty": qty}
 
+    # every purchased part keeps a next-cycle PO on the books, due just beyond
+    # the 60-day MRP horizon — a visible supply pipeline for parts whose
+    # near-term demand is already covered, without disturbing the plan
+    for matnr, (desc, lifnr, price, plifz, meins, scen) in ROHS.items():
+        has_open = db.one(conn, """SELECT 1 AS X FROM EKPO p
+            JOIN EKET e ON e.EBELN=p.EBELN AND e.EBELP=p.EBELP
+            WHERE p.MATNR=? AND IFNULL(p.ELIKZ,'')='' AND IFNULL(p.LOEKZ,'')=''
+              AND (e.MENGE - IFNULL(e.WEMNG,0)) > 0""", (matnr,))
+        if has_open:
+            continue
+        w = roh_weekly[matnr] or 10
+        due = 63 + sum(ord(c) for c in matnr) % 12
+        make_po(matnr, [(due, math.ceil(2.5 * w))], bedat_off=due - plifz)
+
     # ---------------- closed PO history + EKBE receipts ----------------
-    # roughly monthly receipts over the past ~4.5 months; the dual_source
+    # roughly monthly receipts over the past ~7 months; the dual_source
     # material alternates between an unreliable primary and a punctual alternate
+    HIST_OFFSETS = (-215, -188, -161, -134, -107, -80, -52, -27)
     for matnr, (desc, lifnr, price, plifz, meins, scen) in ROHS.items():
         w = roh_weekly[matnr]
-        for j, bedat_off in enumerate((-134, -107, -80, -52, -27)):
+        for j, bedat_off in enumerate(HIST_OFFSETS):
             hist_lifnr = lifnr
             if scen == "leadtime":
                 actual_lt = rng.randint(22, 26)
@@ -658,7 +673,7 @@ def main(db_path: str | None = None, today: date | None = None) -> None:
                                      "BUDAT": d(budat_off), "MENGE": qty,
                                      "DMBTR": round(qty * price, 2), "SHKZG": "S",
                                      "MATNR": matnr, "WERKS": PLANT})
-            if scen == "quality_hold" and j >= 3:
+            if scen == "quality_hold" and j >= len(HIST_OFFSETS) - 2:
                 # a slice of the two most recent receipts failed incoming
                 # inspection and went back to the vendor (mvmt 122). BEWTP 'Q'
                 # keeps these rows out of lead-time/OTD stats (BEWTP='E').
@@ -673,6 +688,36 @@ def main(db_path: str | None = None, today: date | None = None) -> None:
                                          "DMBTR": round(ret_qty * price, 2),
                                          "SHKZG": "H", "MATNR": matnr,
                                          "WERKS": PLANT})
+
+    # ---------------- closed production-order history (plan adherence) ------
+    # Five completed orders per in-house material over the past ~4 months.
+    # Most lines finish on schedule; the body shop (AG-BODY-SHL) and the EV
+    # battery line (AG-BATT-PK35) run chronically late — that gap is the
+    # planned-vs-actual story for in-house supply.
+    LATE_LINES = {"AG-BODY-SHL": (2, 4), "AG-BATT-PK35": (1, 3)}
+    hist_orders = [(m, 3, FGS[m][2]) for m in FGS] + \
+                  [(m, HALBS[m][1], halb_weekly[m]) for m in HALBS]
+    for matnr, dzeit, weekly in hist_orders:
+        for off in (-118, -90, -62, -34, -13):
+            qty = round(weekly) or 10
+            lo, hi = LATE_LINES.get(matnr, (-1, 1))
+            slip = rng.randint(lo, hi)
+            done = round(qty * (0.96 if rng.random() < 0.15 else 1.0))
+            aufnr = ids.next("aufnr", 12)
+            db.insert(conn, "AFKO", {"AUFNR": aufnr, "RSNUM": "",
+                                     "GLTRP": d(off), "GSTRP": d(off - dzeit),
+                                     "GLTRS": d(off), "GSTRS": d(off - dzeit),
+                                     "GAMNG": qty, "GMEIN": "ST",
+                                     "PLNBEZ": matnr, "DISPO": "001",
+                                     "FEVOR": "001", "STLBEZ": matnr,
+                                     "AUFPL": ""})
+            db.insert(conn, "AFPO", {"AUFNR": aufnr, "POSNR": "0001",
+                                     "MATNR": matnr, "PWERK": PLANT,
+                                     "DWERK": PLANT, "PSMNG": qty,
+                                     "WEMNG": done, "PSAMG": 0,
+                                     "KDAUF": "", "KDPOS": "",
+                                     "DGLTP": d(off), "LTRMI": d(off + slip),
+                                     "DAUAT": "PP01", "ELIKZ": "X"})
 
     conn.execute("INSERT OR REPLACE INTO ZCONFIG VALUES ('seeded_scenarios', ?)",
                  (json.dumps(seeded),))

@@ -8,7 +8,7 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23e85a30'/%3E%3Ctext x='16' y='22' font-family='Arial' font-size='17' font-weight='800' fill='white' text-anchor='middle'%3EC%3C/text%3E%3C/svg%3E">
   <link rel="preconnect" href="https://api.fontshare.com">
   <link href="https://api.fontshare.com/v2/css?f[]=satoshi@400,500,600,700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/styles.css?v=19">
+  <link rel="stylesheet" href="/static/styles.css?v=20">
 </head>
 <body>
   <div class="app-shell">
@@ -165,9 +165,9 @@
 
               <div class="material-pane" id="material-bom">
                 <div class="metric-grid compact four" id="bom-chips"></div>
-                <section class="detail-card">
-                  <div class="detail-head"><div><h3 id="bom-flow-title">Where this part goes</h3><p id="bom-flow-sub">BOM explosion — from this material up to the vehicles that consume it.</p></div></div>
-                  <div id="bom-flow"></div>
+                <section class="detail-card" id="bom-hierarchy-card">
+                  <div class="detail-head"><div><h3>BOM hierarchy · where this part is used</h3><p>Every level from this material upward — the assemblies it feeds and the vehicles those become.</p></div><span class="status-pill status-ok" id="bom-hierarchy-count">0 parents</span></div>
+                  <div id="bom-hierarchy"></div>
                 </section>
                 <section class="detail-card" id="bom-models-card">
                   <div class="detail-head"><div><h3>Vehicle models that need this part</h3><p>Quantity per vehicle, the assembly path it travels through, and the weekly build that drives demand.</p></div><span class="status-pill status-ok" id="bom-models-count">0 models</span></div>
@@ -182,11 +182,11 @@
               <div class="material-pane" id="material-pva">
                 <div class="metric-grid compact four" id="pva-metrics"></div>
                 <section class="detail-card">
-                  <div class="detail-head"><div><h3>Supplier scorecard</h3><p>Planned lead time in SAP versus what each supplier actually delivers.</p></div></div>
+                  <div class="detail-head"><div><h3 id="pva-score-title">Supplier scorecard</h3><p id="pva-score-sub">Planned lead time in SAP versus what each supplier actually delivers.</p></div></div>
                   <div id="pva-suppliers"></div>
                 </section>
                 <section class="detail-card">
-                  <div class="detail-head"><div><h3>Receipt history · promise vs delivery</h3><p>Each goods receipt against the schedule-line date the supplier committed to.</p></div><span class="status-pill status-ok" id="pva-receipt-count">0 receipts</span></div>
+                  <div class="detail-head"><div><h3 id="pva-hist-title">Receipt history · promise vs delivery</h3><p id="pva-hist-sub">Each goods receipt against the schedule-line date the supplier committed to.</p></div><span class="status-pill status-ok" id="pva-receipt-count">0 receipts</span></div>
                   <div class="table-wrap"><table class="data-table"><thead id="pva-head"></thead><tbody id="pva-body"></tbody></table></div>
                 </section>
               </div>
@@ -325,6 +325,6 @@
   </aside>
 
   <div class="toast-region" id="toast-region" aria-live="polite"></div>
-  <script src="/static/app.js?v=19"></script>
+  <script src="/static/app.js?v=20"></script>
 </body>
 </html>
