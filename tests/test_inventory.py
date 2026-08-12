@@ -53,7 +53,35 @@ def test_inventory_projection_and_risk_days(fresh_conn):
             assert r["risk_buffer_days"] <= r["risk_shortfall_days"]
 
 
+def test_inventory_line_impact_and_supplier_fields(fresh_conn):
+    inv = server._inventory(fresh_conn)
+    li = inv["line_impact"]
+    for r in inv["rows"]:
+        # supplier is flattened for the board from the lead-time record
+        if r["lead_time"]:
+            assert r["supplier"] == r["lead_time"]["supplier"]
+        if r["line_stop_days"] is not None:
+            # an uncovered demand always belongs to at least one build/sales line
+            assert r["lines_affected"] >= 1
+            assert r["line_stop_date"]
+            assert r["stoppage"] in ("LOW", "MEDIUM", "HIGH")
+        else:
+            assert r["lines_affected"] == 0 and r["revenue_blocked"] == 0
+    stopping = [r for r in inv["rows"] if r["line_stop_days"] is not None]
+    assert stopping, "the seeded dataset always contains starving build lines"
+    assert li["days_to_line_stop"] == min(r["line_stop_days"] for r in stopping)
+    assert li["lines_affected"] >= max(r["lines_affected"] for r in stopping)
+    # dedup across materials: network total never exceeds the per-material sum
+    assert li["revenue_blocked"] <= sum(r["revenue_blocked"] for r in stopping) + 1e-6
+    assert li["revenue_blocked"] > 0, "committed builds behind shortages carry revenue"
+
+
 def test_inventory_today_summary_and_decisions_exist_before_agent_scan(fresh_conn):
+    # the generated dataset ships pre-scanned for the demo; strip the agent's
+    # findings to prove the board is useful without any scan having run
+    fresh_conn.execute("DELETE FROM ZCAUSE")
+    fresh_conn.execute("DELETE FROM ZACTION")
+    fresh_conn.commit()
     inv = server._inventory(fresh_conn)
     today = inv["today"]
     assert today["total_parts"] == inv["total"]

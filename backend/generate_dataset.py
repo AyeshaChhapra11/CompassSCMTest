@@ -35,6 +35,11 @@ from .sap_schema import create_all
 
 SEED = 42
 
+# Fixed generation date: every run of the generator produces byte-identical
+# data, so demo state survives restarts and regenerations. Shift this (or pass
+# `today`) when the dataset should move forward in time.
+ANCHOR_TODAY = date(2026, 8, 12)
+
 # The company's own regional vehicle yards — where finished vehicles are
 # dispatched each week to meet the build program (no external dealers).
 CUSTOMERS = [
@@ -109,10 +114,10 @@ ROHS = {
     "RM-CNG-KIT":   ("CNG Retrofit Kit", "V002", 21500, 14, "ST", "demand_drop"),
     "RM-BOLT-M8":   ("Std Bolt Kit M8", "V005", 95, 7, "ST", "normal"),
     "RM-ALTNR-12V": ("Alternator 12V 90A", "V004", 4300, 12, "ST", "normal"),
-    "RM-INFO-DISP": ("Infotainment Display 9in", "V004", 7600, 14, "ST", "normal"),
+    "RM-INFO-DISP": ("Infotainment Display 9in", "V004", 7600, 14, "ST", "slip"),
     "RM-ECU-BODY":  ("Body Control ECU", "V004", 3900, 14, "ST", "normal"),
-    "RM-LAMP-LED":  ("LED Headlamp Unit", "V004", 2900, 12, "ST", "normal"),
-    "RM-BRG-WHL":   ("Wheel Hub Bearing", "V005", 1350, 9, "ST", "normal"),
+    "RM-LAMP-LED":  ("LED Headlamp Unit", "V004", 2900, 12, "ST", "slip"),
+    "RM-BRG-WHL":   ("Wheel Hub Bearing", "V005", 1350, 9, "ST", "slip"),
     "RM-BADGE-CHR": ("Chrome Badge & Decal Set", "V003", 450, 10, "ST", "normal"),
     "RM-CHRGR-OBC": ("On-board Charger 7.2kW", "V004", 18500, 14, "ST", "normal"),
     "RM-INV-DCDC":  ("DC-DC Converter 3kW", "V004", 9200, 14, "ST", "normal"),
@@ -200,7 +205,7 @@ class Ids:
 
 def main(db_path: str | None = None, today: date | None = None) -> None:
     rng = random.Random(SEED)
-    today = today or date.today()
+    today = today or ANCHOR_TODAY
     ids = Ids()
     conn = db.get_conn(db_path)
     create_all(conn)
@@ -320,18 +325,25 @@ def main(db_path: str | None = None, today: date | None = None) -> None:
             (ROHS[c][2] if c in ROHS else 100) * q for c, q in BOMS[matnr]) * 1.25, 2),
             stock)
 
+    # slow movers: far more cover on hand than the plan needs (> 60 days)
+    SLOW_STOCK = {"RM-BADGE-CHR": 10.5, "RM-WSHIELD": 10.0}
+    # sister-depot stock so shortages at Chakan can resolve as network
+    # transfers instead of new purchases (feeds the Rebalance Agent)
+    DEPOT_EXTRA = {"RM-LAMP-LED", "RM-BRG-WHL"}
     roh_stock: dict[str, float] = {}
     for matnr, (desc, lifnr, price, plifz, meins, scen) in ROHS.items():
         mara(matnr, "ROH", desc, meins)
         w = roh_weekly[matnr]
         eisbe = {"stale_safety": round(5 * w), "overstock": round(12 * w),
-                 "normal": round(0.3 * w), "moq": round(0.4 * w),
+                 "normal": round(0.3 * w), "slip": round(0.3 * w),
+                 "moq": round(0.4 * w),
                  "dual_source": round(0.3 * w)}.get(scen, 0)
-        stock = {"late_po": 2.6, "leadtime": 2.4, "stale_safety": 2.6,
+        stock = SLOW_STOCK.get(matnr) or {
+                 "late_po": 2.6, "leadtime": 2.4, "stale_safety": 2.6,
                  "overstock": 3.0, "sto": 0.4, "overdue_plaf": 3.4,
                  "quality_hold": 0.6, "moq": 2.2, "dual_source": 2.2,
-                 "demand_drop": 3.0, "normal": 3.2}[scen] * w
-        stock = round(stock)
+                 "demand_drop": 3.0, "normal": 3.2, "slip": 3.2}[scen]
+        stock = round(stock * w)
         roh_stock[matnr] = stock
         marc(matnr, PLANT, BESKZ="F", PLIFZ=plifz, DISPO="M01", EISBE=eisbe,
              BSTMI=500 if scen == "moq" else 0,
@@ -340,6 +352,11 @@ def main(db_path: str | None = None, today: date | None = None) -> None:
                                     "RM-SEAT-FAB", "RM-CELL-LFP") else "")
         if scen == "sto":
             mard(matnr, PLANT, stock, speme=1200)
+            marc(matnr, PLANT2, BESKZ="F", PLIFZ=plifz, DISMM="ND", DISPO="M01")
+            mard(matnr, PLANT2, round(6 * w))
+            mbew(matnr, PLANT2, price, round(6 * w))
+        elif matnr in DEPOT_EXTRA:
+            mard(matnr, PLANT, stock)
             marc(matnr, PLANT2, BESKZ="F", PLIFZ=plifz, DISMM="ND", DISPO="M01")
             mard(matnr, PLANT2, round(6 * w))
             mbew(matnr, PLANT2, price, round(6 * w))
@@ -554,6 +571,22 @@ def main(db_path: str | None = None, today: date | None = None) -> None:
                               lot=round(2.5 * w))
             if lines:
                 make_po(matnr, lines, bedat_off=lines[0][0] - plifz)
+        elif scen == "slip":
+            # vendor confirmed the JIT plan but the first delivery slipped a
+            # few days, AND the vendor could not confirm the tail of the plan —
+            # a near-term dip plus an uncovered quantity gap late in the
+            # horizon. The gap is what starves build lines (line-impact story).
+            SLIP_DAYS = {"RM-LAMP-LED": 5, "RM-BRG-WHL": 3, "RM-INFO-DISP": 7}
+            lines = jit_lines(matnr, min_keep=round(0.3 * w) + 0.2 * w,
+                              lot=round(2.5 * w))
+            if lines:
+                off0, q0 = lines[0]
+                lines[0] = (off0 + SLIP_DAYS.get(matnr, 5), q0)
+                drop = 2 if len(lines) > 3 else 1
+                lines = lines[:-drop]
+                make_po(matnr, lines, bedat_off=off0 - plifz)
+                seeded[matnr] = {"scen": scen, "delay": SLIP_DAYS.get(matnr, 5),
+                                 "unconfirmed_lines": drop}
         elif scen == "late_po":
             qty = math.ceil(total - roh_stock[matnr] + w)
             ebeln = make_po(matnr, [(depl + 14, qty)], bedat_off=depl + 14 - plifz)
@@ -786,6 +819,22 @@ def main(db_path: str | None = None, today: date | None = None) -> None:
 
     # ---------------- initial MRP run -> MDKP/MDTB ----------------
     mrp_engine.run_mrp(conn, today=today)
+    conn.commit()
+
+    # ---------------- initial supply plan -> ZSPLAN ----------------
+    # pre-generate the planner's recommendations so the Rebalance Agent has
+    # transfers, liquidations and buy proposals on first load (imported here
+    # to keep module load order simple)
+    from . import supply_planner
+    supply_planner.generate_plan(conn, today=today)
+    conn.commit()
+
+    # ---------------- initial risk-agent scan -> ZCAUSE/ZACTION ----------------
+    # drain the scan generator so diagnosed causes, pegged revenue exposure and
+    # proposed actions are on the board before anyone clicks "Run AI review"
+    from . import agent as agent_mod
+    for _ in agent_mod.scan(conn, today=today):
+        pass
     conn.commit()
     conn.close()
 

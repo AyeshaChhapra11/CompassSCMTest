@@ -45,7 +45,10 @@ def _ensure_asns(conn):
         QTY REAL, ETA TEXT, CARRIER TEXT, STATUS TEXT DEFAULT 'in_transit')""")
     if db.one(conn, "SELECT COUNT(*) AS N FROM ZASN")["N"]:
         return
-    today = date.today()
+    # anchor to the dataset's MRP date, not the wall clock, so the seeded
+    # shipments are identical no matter when the server first runs
+    r = db.one(conn, "SELECT MAX(DSDAT) AS D FROM MDKP")
+    today = db.from_dats(r["D"]) if r and r["D"] else date.today()
     horizon = db.dats(today + timedelta(days=28))
     lines = db.rows(conn, """
         SELECT p.MATNR, p.EBELN, p.EBELP, e.EINDT,
