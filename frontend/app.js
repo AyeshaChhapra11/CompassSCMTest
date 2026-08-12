@@ -14,6 +14,10 @@ const app = {
   materialTab: "overview",
   networkTab: "all",
   networkRiskOnly: false,
+  filterStatus: "",
+  filterSupplier: "",
+  filterLineStop: "",
+  filterRevenue: "",
   rebalanceTab: "moves",
   selectedRec: "",
   selectedExcess: "",
@@ -102,6 +106,7 @@ async function request(url, options = {}) {
 function showSkeletons() {
   const tile = `<div class="skeleton-tile"><i></i><i class="wide"></i><i></i></div>`;
   $("#network-metrics").innerHTML = tile.repeat(4);
+  $("#impact-metrics").innerHTML = tile.repeat(3);
   $("#risk-summary").innerHTML = `<div class="risk-stat">${`<span class="skeleton-line"></span>`.repeat(3)}</div>`.repeat(6);
   $("#network-body").innerHTML = `<tr><td colspan="14">${`<div class="skeleton-row"></div>`.repeat(6)}</td></tr>`;
   $("#resolution-stats").innerHTML = tile.repeat(4);
@@ -262,6 +267,22 @@ function renderInventory() {
     metric("▦", "Materials tracked", nf.format(inv.total), `${inv.total - inv.summary.healthy} flagged by the agent`),
   ].join("");
 
+  const impact = inv.line_impact || {};
+  const stopDays = impact.days_to_line_stop;
+  $("#impact-metrics").innerHTML = [
+    `<article class="metric-card impact-card ${stopDays != null && stopDays <= 7 ? "danger" : ""}"><span class="metric-icon">◉</span><div><small>Days to first line stop</small><strong>${stopDays == null ? "No stop projected" : stopDays === 0 ? "Today" : `${stopDays} day${stopDays === 1 ? "" : "s"}`}</strong><em>${stopDays == null ? "Every build line is covered inside the 60-day horizon" : "First build line starves without a fix"}</em></div></article>`,
+    `<article class="metric-card impact-card ${impact.lines_affected ? "danger" : ""}"><span class="metric-icon">☰</span><div><small>Build lines affected</small><strong>${nf.format(impact.lines_affected || 0)}</strong><em>Production and sales lines starving on short materials</em></div></article>`,
+    `<article class="metric-card impact-card ${impact.revenue_blocked ? "danger" : ""}"><span class="metric-icon">₹</span><div><small>Revenue blocked</small><strong>${fmtMoney(impact.revenue_blocked || 0)}</strong><em>Across ${impact.sales_lines || 0} committed sales lines (deduplicated)</em></div></article>`,
+  ].join("");
+
+  const supplierSelect = $("#flt-supplier");
+  if (supplierSelect) {
+    const suppliers = [...new Set(rows.map((r) => r.supplier).filter(Boolean))].sort();
+    supplierSelect.innerHTML = `<option value="">Supplier · All</option>` +
+      suppliers.map((s) => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join("");
+    supplierSelect.value = app.filterSupplier;
+  }
+
   $("#risk-summary").innerHTML = [
     ["Recoverable shortage units", nf.format(control.shortage_units ?? 0), `${control.shortage_orders || 0} committed build lines still savable`, "danger"],
     ["Revenue the agent can protect", fmtMoney(control.shortage_value ?? k.revenue_at_risk), `${k.p1_risks || 0} P1 production risks in play`, "danger"],
@@ -270,7 +291,7 @@ function renderInventory() {
     ["Cancellable purchase orders", nf.format(control.pos_to_cancel ?? 0), "Open POs no demand actually needs", ""],
     ["Spend the agent can recall", fmtMoney(control.pos_cancel_value ?? 0), "Committed money that can come back", ""],
   ].map(([label, value, note, tone]) => `<div class="risk-stat ${tone}"><small>${escapeHtml(label)} <b class="info-dot" title="${escapeHtml(note)}">i</b></small><strong>${escapeHtml(value)}</strong><span>${escapeHtml(note)}</span></div>`).join("");
-  animateCounters("#network-metrics strong, #risk-summary strong");
+  animateCounters("#network-metrics strong, #impact-metrics strong, #risk-summary strong");
   renderNetworkTable();
 }
 
@@ -299,16 +320,27 @@ function animateCounters(selector) {
   countersAnimated = true;
 }
 
+function hasActiveFilters() {
+  return Boolean(app.filterStatus || app.filterSupplier || app.filterLineStop
+    || app.filterRevenue || app.abcFilter || app.networkRiskOnly);
+}
+
 function networkRows() {
   const query = $("#network-search")?.value.trim().toLowerCase() || "";
   return (app.data.inventory.rows || []).filter((row) => {
-    const textMatch = !query || `${row.name} ${row.matnr}`.toLowerCase().includes(query);
+    const textMatch = !query || `${row.name} ${row.matnr} ${row.supplier || ""}`.toLowerCase().includes(query);
     const tabMatch = app.networkTab === "all"
       || (app.networkTab === "excess" && hasExcess(row))
       || (app.networkTab === "stockout" && ["critical", "below_safety"].includes(row.status))
       || app.networkTab === "supply";
     const abcMatch = !app.abcFilter || row.abc === app.abcFilter;
-    return textMatch && tabMatch && abcMatch && (!app.networkRiskOnly || row.status !== "healthy");
+    const statusMatch = !app.filterStatus || row.status === app.filterStatus;
+    const supplierMatch = !app.filterSupplier || row.supplier === app.filterSupplier;
+    const lineStopMatch = !app.filterLineStop
+      || (row.line_stop_days != null && row.line_stop_days <= Number(app.filterLineStop));
+    const revenueMatch = app.filterRevenue !== "blocked" || (row.revenue_blocked || 0) > 0;
+    return textMatch && tabMatch && abcMatch && statusMatch && supplierMatch
+      && lineStopMatch && revenueMatch && (!app.networkRiskOnly || row.status !== "healthy");
   }).sort((a, b) => {
     const order = { critical: 0, below_safety: 1, supply_late: 2, excess: 3, healthy: 4 };
     return order[a.status] - order[b.status] || a.name.localeCompare(b.name);
@@ -366,6 +398,34 @@ function agentCell(row) {
   return `<td><button class="agent-link" data-agent-route="${agent.route}" data-material="${escapeHtml(row.matnr)}">${escapeHtml(agent.label)} →</button></td>`;
 }
 
+function supplierCell(rowOrName, leadTime = null) {
+  const name = typeof rowOrName === "string" ? rowOrName : rowOrName.supplier;
+  const lt = leadTime || (typeof rowOrName === "object" ? rowOrName.lead_time : null);
+  if (!name) return `<td><small>—</small></td>`;
+  const sub = lt && lt.actual_days != null
+    ? `${Math.round(lt.actual_days)}d actual · ${lt.on_time_rate == null ? "no" : `${Math.round(lt.on_time_rate)}%`} on-time`
+    : "";
+  const risky = lt && lt.status === "at_risk";
+  return `<td><div class="supplier-cell ${risky ? "risky" : ""}"><strong>${escapeHtml(name)}</strong>${sub ? `<small>${risky ? "⚠ " : ""}${escapeHtml(sub)}</small>` : ""}</div></td>`;
+}
+
+function lineStopCell(row) {
+  const days = row.line_stop_days;
+  if (days == null) return `<td class="num"><small>—</small></td>`;
+  const tone = days <= 3 ? "status-critical" : days <= 7 ? "status-below_safety" : "status-supply_late";
+  return `<td class="num"><span class="status-pill ${tone}" title="First build line stops ${fmtDate(row.line_stop_date)}">${days === 0 ? "Today" : `${days}d`}</span></td>`;
+}
+
+function linesAffectedCell(row) {
+  if (!row.lines_affected) return `<td class="num"><small>—</small></td>`;
+  return `<td class="num"><strong>${nf.format(row.lines_affected)}</strong> <small>line${row.lines_affected === 1 ? "" : "s"}</small></td>`;
+}
+
+function revenueBlockedCell(row) {
+  if (!(row.revenue_blocked > 0)) return `<td class="num"><small>—</small></td>`;
+  return `<td class="num"><strong class="text-danger">${fmtMoney(row.revenue_blocked)}</strong></td>`;
+}
+
 function asnCell(row) {
   if (row.asn_cover) {
     return `<td><span class="asn-pill ok" title="Covers the projected shortage">▶ ${escapeHtml(row.asn_cover.asn_id)} · ${fmtDate(row.asn_cover.eta, true)} ✓</span></td>`;
@@ -379,38 +439,40 @@ function asnCell(row) {
 
 const NETWORK_TABS = {
   all: {
-    head() {
-      const dates = (app.data.inventory.rows?.[0]?.daily_7 || []).map((p) => p.d);
-      return `<tr><th>Site</th><th>Material</th><th>Status</th><th>Cover</th>${dates.map((d) => `<th class="num">${fmtDate(d, true)}</th>`).join("")}<th>60-day health</th><th>Hand off to</th></tr>`;
-    },
+    head: () => `<tr><th>Site</th><th>Material</th><th>Supplier</th><th>Status</th><th>Cover</th><th class="num">Line stop in</th><th class="num">Lines affected</th><th class="num">Revenue blocked</th><th>60-day health</th><th>Hand off to</th></tr>`,
     rows() {
       const query = $("#network-search")?.value.trim().toLowerCase() || "";
       const plantRows = networkRows().map((row) => `<tr>
         ${siteCell("Chakan vehicle plant", "1000")}
         ${materialCell(row.matnr, row.name, `${row.matnr} · ${row.meins}`, row.abc)}
+        ${supplierCell(row)}
         <td><span class="status-pill status-${row.status}">${statusLabel[row.status] || row.status}</span></td>
         <td><strong>${row.cover_days == null ? "—" : `${row.cover_days} days`}</strong></td>
-        ${(row.daily_7 || []).map((point) => `<td class="num"><span class="${point.b < 0 ? "status-pill status-short" : ""}">${nf.format(point.b)}</span></td>`).join("")}
+        ${lineStopCell(row)}
+        ${linesAffectedCell(row)}
+        ${revenueBlockedCell(row)}
         <td><div class="health-strip" title="Projected inventory health">${(row.buckets || []).map((b) => `<i class="health-block ${b.state}" title="${escapeHtml(b.label || "")}: min ${nf.format(b.min)}"></i>`).join("")}</div></td>
         ${agentCell(row)}
       </tr>`);
-      const nDates = (app.data.inventory.rows?.[0]?.daily_7 || []).length;
-      const depotRows = app.networkRiskOnly ? [] : (app.data.control?.depot_rows || [])
+      const depotRows = hasActiveFilters() ? [] : (app.data.control?.depot_rows || [])
         .filter((r) => !query || `${r.name} ${r.matnr}`.toLowerCase().includes(query))
         .map((r) => `<tr>
           ${siteCell("Nashik plant depot", "1100")}
           ${materialCell(r.matnr, r.name, `${r.matnr} · ${r.meins}`)}
+          ${supplierCell("Internal · Nashik depot")}
           <td><span class="status-pill status-excess">Donor stock</span></td>
           <td><strong>—</strong></td>
-          ${Array.from({ length: nDates }, () => `<td class="num">${nf.format(r.qty)}</td>`).join("")}
-          <td><small>${fmtMoney(r.value)} held for transfer</small></td>
+          <td class="num"><small>—</small></td>
+          <td class="num"><small>—</small></td>
+          <td class="num"><small>—</small></td>
+          <td><small>${nf.format(r.qty)} ${escapeHtml(r.meins)} · ${fmtMoney(r.value)} held for transfer</small></td>
           <td><button class="agent-link" data-agent-route="rebalance" data-material="${escapeHtml(r.matnr)}">Rebalance stock →</button></td>
         </tr>`);
       return [...plantRows, ...depotRows];
     },
   },
   excess: {
-    head: () => `<tr><th>Site</th><th>Material</th><th class="num">On hand</th><th class="num">Above target by</th><th class="num">Cash trapped</th><th>Idle from</th><th>Hand off to</th></tr>`,
+    head: () => `<tr><th>Site</th><th>Material</th><th>Supplier</th><th class="num">On hand</th><th class="num">Above target by</th><th class="num">Cash trapped</th><th>Idle from</th><th>Hand off to</th></tr>`,
     rows: () => {
       const query = $("#network-search")?.value.trim().toLowerCase() || "";
       const excessRows = networkRows().map((row) => {
@@ -418,6 +480,7 @@ const NETWORK_TABS = {
         return `<tr>
           ${siteCell("Chakan vehicle plant", "1000")}
           ${materialCell(row.matnr, row.name, `${row.matnr} · ${row.meins}`, row.abc)}
+          ${supplierCell(row)}
           <td class="num"><strong>${nf.format(row.stock)}</strong></td>
           <td class="num"><span class="status-pill status-excess">${nf.format(info.qty)} ${escapeHtml(row.meins)}</span></td>
           <td class="num"><strong>${fmtMoney(info.value)}</strong></td>
@@ -426,10 +489,14 @@ const NETWORK_TABS = {
         </tr>`;
       });
       const deadRows = (app.data?.control?.slow_dead?.items || [])
-        .filter((x) => (!query || `${x.name} ${x.matnr}`.toLowerCase().includes(query)) && (!app.abcFilter || x.abc === app.abcFilter))
+        .filter((x) => (!query || `${x.name} ${x.matnr} ${x.vendor || ""}`.toLowerCase().includes(query))
+          && (!app.abcFilter || x.abc === app.abcFilter)
+          && (!app.filterSupplier || x.vendor === app.filterSupplier)
+          && !app.filterStatus && !app.filterLineStop && !app.filterRevenue)
         .map((x) => `<tr>
           ${siteCell("Chakan vehicle plant", "1000")}
           ${materialCell(x.matnr, x.name, `${x.matnr} · ${x.meins}`, x.abc)}
+          ${supplierCell(x.vendor || "")}
           <td class="num"><strong>${nf.format(x.stock)}</strong></td>
           <td class="num"><span class="status-pill ${x.cls === "dead" ? "status-short" : "status-buffer"}">${x.cls === "dead" ? "Dead stock" : `Slow · ${nf.format(x.cover_days)}d cover`}</span></td>
           <td class="num"><strong>${fmtMoney(x.tied_value)}</strong></td>
@@ -440,12 +507,13 @@ const NETWORK_TABS = {
     },
   },
   stockout: {
-    head: () => `<tr><th>Site</th><th>Material</th><th>Status</th><th>Runs out</th><th class="num">Deepest shortfall</th><th class="num">Days left</th><th>Inbound ASN</th><th>Hand off to</th></tr>`,
+    head: () => `<tr><th>Site</th><th>Material</th><th>Supplier</th><th>Status</th><th>Runs out</th><th class="num">Deepest shortfall</th><th class="num">Days left</th><th>Inbound ASN</th><th>Hand off to</th></tr>`,
     rows: () => networkRows().map((row) => {
       const info = stockoutInfo(row);
       return `<tr class="${row.asn_covered ? "asn-covered" : ""}">
         ${siteCell("Chakan vehicle plant", "1000")}
         ${materialCell(row.matnr, row.name, `${row.matnr} · ${row.meins}`, row.abc)}
+        ${supplierCell(row)}
         <td><span class="status-pill status-${row.status}">${statusLabel[row.status] || row.status}</span></td>
         <td><strong>${info.date ? fmtDate(info.date) : "—"}</strong></td>
         <td class="num"><span class="${(info.depth || 0) < 0 ? "status-pill status-short" : ""}">${nf.format(info.depth ?? 0)} ${escapeHtml(row.meins)}</span></td>
@@ -456,12 +524,13 @@ const NETWORK_TABS = {
     }),
   },
   supply: {
-    head: () => `<tr><th>Site</th><th>Material</th><th class="num">On hand</th><th class="num">Daily burn</th><th class="num">Days of cover</th><th class="num">Safety stock</th><th class="num">Inbound · 60d</th><th>60-day health</th><th>Hand off to</th></tr>`,
+    head: () => `<tr><th>Site</th><th>Material</th><th>Supplier</th><th class="num">On hand</th><th class="num">Daily burn</th><th class="num">Days of cover</th><th class="num">Safety stock</th><th class="num">Inbound · 60d</th><th>60-day health</th><th>Hand off to</th></tr>`,
     rows: () => networkRows().map((row) => {
       const daily = row.demand > 0 ? row.demand / 60 : 0;
       return `<tr>
         ${siteCell("Chakan vehicle plant", "1000")}
         ${materialCell(row.matnr, row.name, `${row.matnr} · ${row.meins}`, row.abc)}
+        ${supplierCell(row)}
         <td class="num"><strong>${nf.format(row.stock)}</strong></td>
         <td class="num">${daily ? nf.format(Math.round(daily)) : "—"}</td>
         <td class="num"><strong class="${row.cover_days != null && row.cover_days < 7 ? "text-danger" : ""}">${row.cover_days == null ? "∞" : row.cover_days}</strong></td>
@@ -494,8 +563,13 @@ function renderAbcStrip() {
 function renderNetworkTable() {
   renderAbcStrip();
   const isMap = app.networkTab === "map";
+  $("#network-filterbar").hidden = isMap;
   $("#network-table-wrap").hidden = isMap;
   $("#network-map").hidden = !isMap;
+  const abcSelect = $("#flt-abc");
+  if (abcSelect) abcSelect.value = app.abcFilter;
+  const clear = $("#flt-clear");
+  if (clear) clear.hidden = !hasActiveFilters() && !($("#network-search")?.value || "");
   if (isMap) { renderNetworkMap(); return; }
   const tab = NETWORK_TABS[app.networkTab] || NETWORK_TABS.all;
   const rows = tab.rows();
@@ -503,6 +577,19 @@ function renderNetworkTable() {
   $("#network-body").innerHTML = rows.length ? rows.join("") : `<tr><td colspan="14"><div class="empty-state">No materials match this view.</div></td></tr>`;
   $$('[data-agent-route]', $("#network-body")).forEach((button) => button.addEventListener("click", () => gotoRoute(button.dataset.agentRoute, button.dataset.material)));
 }
+
+// simplified India coastline (lat, lon) — a soft geographic backdrop so the
+// node positions read as places, not floating dots
+const INDIA_OUTLINE = [
+  [34.8, 74.5], [33.2, 73.9], [32.0, 74.8], [30.0, 73.3], [27.0, 70.7],
+  [24.4, 69.0], [23.7, 68.2], [22.6, 68.9], [21.8, 69.3], [20.7, 70.9],
+  [21.7, 72.5], [19.1, 72.8], [15.5, 73.8], [12.9, 74.8], [10.0, 76.1],
+  [8.1, 77.4], [9.9, 78.9], [11.4, 79.8], [13.1, 80.3], [15.7, 80.2],
+  [16.3, 81.7], [17.7, 83.3], [19.5, 85.1], [21.5, 87.1], [21.6, 88.6],
+  [23.2, 88.9], [24.7, 88.2], [25.4, 89.9], [26.4, 89.6], [26.6, 92.1],
+  [27.9, 96.3], [29.3, 95.0], [28.1, 88.9], [30.1, 81.0], [31.1, 79.0],
+  [32.7, 78.6], [33.7, 78.9], [35.2, 77.3],
+];
 
 function renderNetworkMap() {
   const net = app.network;
@@ -516,29 +603,96 @@ function renderNetworkMap() {
   const lats = nodes.map((n) => n.geo[0]), lons = nodes.map((n) => n.geo[1]);
   const [minLat, maxLat] = [Math.min(...lats), Math.max(...lats)];
   const [minLon, maxLon] = [Math.min(...lons), Math.max(...lons)];
-  const W = 980, H = 460, PAD = 60;
-  const px = (n) => PAD + ((n.geo[1] - minLon) / Math.max(.001, maxLon - minLon)) * (W - 2 * PAD);
-  const py = (n) => PAD + ((maxLat - n.geo[0]) / Math.max(.001, maxLat - minLat)) * (H - 2 * PAD);
+  const W = 960, H = 620, PAD = 82;
+  // equirectangular projection that keeps India's true aspect instead of
+  // stretching 20° of latitude across a widescreen box
+  const kx = Math.cos(((minLat + maxLat) / 2) * Math.PI / 180);
+  const scale = Math.min((W - 2 * PAD) / Math.max(.001, (maxLon - minLon) * kx),
+    (H - 2 * PAD) / Math.max(.001, maxLat - minLat));
+  const projX = (lon) => W / 2 + (lon - (minLon + maxLon) / 2) * kx * scale;
+  const projY = (lat) => H / 2 + ((minLat + maxLat) / 2 - lat) * scale;
+  nodes.forEach((n) => { n.x = projX(n.geo[1]); n.y = projY(n.geo[0]); });
+  // relax the Pune–Chakan–Nashik pile-up, keeping the plant pinned so
+  // geography still anchors the picture. Collisions are elliptical in label
+  // space: a caption needs far more horizontal clearance than vertical
+  const AX = 190, AY = 66;
+  const clamp = (n) => {
+    n.x = Math.min(W - 100, Math.max(100, n.x));
+    n.y = Math.min(H - 44, Math.max(48, n.y));
+  };
+  for (let iter = 0; iter < 240; iter += 1) {
+    let moved = false;
+    for (let i = 0; i < nodes.length; i += 1) {
+      for (let j = i + 1; j < nodes.length; j += 1) {
+        const a = nodes[i], b = nodes[j];
+        const dx = (b.x - a.x) / AX, dy = (b.y - a.y) / AY;
+        const dist = Math.hypot(dx, dy) || .01;
+        if (dist >= 1) continue;
+        const push = (1 - dist) / 2;
+        const ux = (dx / dist) * AX * push, uy = (dy / dist) * AY * push;
+        if (a.tone !== "plant") { a.x -= ux; a.y -= uy; clamp(a); moved = true; }
+        if (b.tone !== "plant") { b.x += ux; b.y += uy; clamp(b); moved = true; }
+      }
+    }
+    if (!moved) break;
+  }
+
   const byId = Object.fromEntries(nodes.map((n) => [n.id, n]));
   const toneColor = { plant: "#e85a30", warehouse: "#27845b", vendor: "#2f66d0", customer: "#b86b14" };
+  const outline = INDIA_OUTLINE.map(([lat, lon], i) => `${i ? "L" : "M"}${projX(lon).toFixed(1)} ${projY(lat).toFixed(1)}`).join(" ") + " Z";
+
+  const lanePath = (a, b) => {
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const cx = (a.x + b.x) / 2 - dy * .16, cy = (a.y + b.y) / 2 + dx * .16;
+    return `M${a.x.toFixed(1)} ${a.y.toFixed(1)} Q${cx.toFixed(1)} ${cy.toFixed(1)} ${b.x.toFixed(1)} ${b.y.toFixed(1)}`;
+  };
+  const laneColor = { supply: "#2f66d0", sales: "#b86b14", sto: "#27845b" };
   const lanes = (net.lanes || []).map((lane) => {
     const a = byId[lane.frm], b = byId[lane.to];
     if (!a || !b) return "";
     const trouble = lane.late || lane.at_risk;
-    return `<line x1="${px(a)}" y1="${py(a)}" x2="${px(b)}" y2="${py(b)}" stroke="${trouble ? "#cf3d3d" : "#d8d6d4"}" stroke-width="${trouble ? 2 : 1.2}" stroke-dasharray="${lane.kind === "sto" ? "6 4" : trouble ? "4 3" : "none"}" opacity=".85"/>`;
+    const active = trouble || (lane.kind === "sto" && lane.active);
+    const color = trouble ? "#cf3d3d" : laneColor[lane.kind] || "#c9c6c2";
+    return `<path class="map-lane ${active ? "flow" : ""}" d="${lanePath(a, b)}" fill="none" stroke="${color}" stroke-width="${trouble ? 2.2 : 1.5}" stroke-linecap="round" stroke-dasharray="${active ? "7 6" : lane.kind === "sto" ? "2 5" : "none"}" opacity="${trouble ? ".9" : ".38"}"/>`;
   }).join("");
+
   const dots = nodes.map((n) => {
     const risky = (n.late_pos || 0) > 0 || (n.revenue_at_risk || 0) > 0 || (n.attention || 0) > 0;
     const sub = n.tone === "vendor" ? `${n.open_pos} open POs${n.late_pos ? ` · ${n.late_pos} late` : ""}`
       : n.tone === "customer" ? (n.revenue_at_risk ? `${fmtMoney(n.revenue_at_risk)} at risk` : `${n.orders_open} open orders`)
       : n.tone === "warehouse" ? `${(n.stock || []).length} transferable materials`
       : `${n.attention || 0} of ${n.total || 0} materials need attention`;
-    const r = n.tone === "plant" ? 13 : n.tone === "warehouse" ? 10 : 7;
-    return `<g class="map-node"><circle cx="${px(n)}" cy="${py(n)}" r="${r}" fill="${toneColor[n.tone]}" opacity=".92"/>${risky ? `<circle cx="${px(n)}" cy="${py(n)}" r="${r + 5}" fill="none" stroke="#cf3d3d" stroke-width="1.6" opacity=".7"/>` : ""}<text x="${px(n)}" y="${py(n) - r - 7}" text-anchor="middle" class="map-label">${escapeHtml(n.name)}</text><text x="${px(n)}" y="${py(n) + r + 14}" text-anchor="middle" class="map-sub">${escapeHtml(sub)}</text></g>`;
+    const r = n.tone === "plant" ? 14 : n.tone === "warehouse" ? 11 : 8;
+    return `<g class="map-node ${risky ? "risky" : ""}">
+      <title>${escapeHtml(`${n.name} · ${n.city || ""}\n${sub}`)}</title>
+      <circle class="node-halo" cx="${n.x}" cy="${n.y}" r="${r + 7}" fill="${toneColor[n.tone]}" opacity=".14"/>
+      ${risky ? `<circle class="node-alert" cx="${n.x}" cy="${n.y}" r="${r + 5.5}" fill="none" stroke="#cf3d3d" stroke-width="1.6"/>` : ""}
+      <circle class="node-dot" cx="${n.x}" cy="${n.y}" r="${r}" fill="${toneColor[n.tone]}" stroke="#ffffff" stroke-width="2.4"/>
+      <text x="${n.x}" y="${n.y - r - 10}" text-anchor="middle" class="map-label">${escapeHtml(n.name)}</text>
+      <text x="${n.x}" y="${n.y + r + 15}" text-anchor="middle" class="map-sub ${risky ? "danger" : ""}">${escapeHtml(sub)}</text>
+    </g>`;
   }).join("");
+
   $("#network-map").innerHTML = `
-    <div class="map-legend"><span><i style="background:#e85a30"></i>Vehicle plant</span><span><i style="background:#27845b"></i>Depot</span><span><i style="background:#2f66d0"></i>Vendor</span><span><i style="background:#b86b14"></i>Region yard</span><span><i class="lane-late"></i>Late / at-risk lane</span></div>
-    <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Supply network map">${lanes}${dots}</svg>`;
+    <div class="map-legend">
+      <span><i style="background:#e85a30"></i>Vehicle plant</span>
+      <span><i style="background:#27845b"></i>Depot</span>
+      <span><i style="background:#2f66d0"></i>Vendor</span>
+      <span><i style="background:#b86b14"></i>Region yard</span>
+      <span><i class="lane-late"></i>Late / at-risk lane</span>
+      <span class="legend-hint">Hover a node for detail</span>
+    </div>
+    <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Supply network map of plants, vendors, and region yards across India">
+      <defs>
+        <radialGradient id="map-vignette" cx="50%" cy="42%" r="75%">
+          <stop offset="0%" stop-color="#ffffff" stop-opacity="0"/>
+          <stop offset="100%" stop-color="#e8e2da" stop-opacity=".55"/>
+        </radialGradient>
+      </defs>
+      <path d="${outline}" fill="#efe9e2" stroke="#ddd5cb" stroke-width="1.2" stroke-linejoin="round"/>
+      <rect x="0" y="0" width="${W}" height="${H}" fill="url(#map-vignette)" pointer-events="none"/>
+      ${lanes}${dots}
+    </svg>`;
 }
 
 function renderMaterialOptions() {
@@ -599,6 +753,9 @@ function renderMaterial() {
   renderAsnTracker(row, md);
   renderMaterialRecommendation(md);
   renderDaily(row, md);
+  renderBomTab(row, md);
+  renderPlanVsActual(row, md);
+  renderPipeline(row, md);
   requestAnimationFrame(() => drawInventoryChart(row));
 }
 
@@ -695,6 +852,202 @@ function renderDaily(row, md) {
     `<tr class="pivot-balance"><td class="measure"><strong>Projected balance</strong><br><small>End of day</small></td>${cells((g) => `<td class="num"><strong class="${g.balance < 0 ? "text-danger" : ""}">${nf.format(g.balance)}</strong></td>`)}</tr>`,
     `<tr><td class="measure"><strong>Status</strong><br><small>Against ${row.safety ? `safety stock ${nf.format(row.safety)}` : "zero"}</small></td>${cells((g) => `<td class="num"><span class="status-pill status-${g.balance < 0 ? "short" : row.safety && g.balance < row.safety ? "buffer" : "ok"}">${g.balance < 0 ? "Shortage" : row.safety && g.balance < row.safety ? "Buffer" : "Covered"}</span></td>`)}</tr>`,
   ].join("");
+}
+
+// ---------------------------------------------------------------- BOM explosion tab
+
+const mtartLabel = { FERT: "Vehicle", HALB: "Assembly", ROH: "Bought-in" };
+
+function bomLink(matnr, name) {
+  const known = (app.data?.inventory?.rows || []).some((r) => r.matnr === matnr);
+  return known ? `<button class="bom-jump" data-bom-jump="${escapeHtml(matnr)}">${escapeHtml(name)}</button>` : escapeHtml(name);
+}
+
+function renderBomTab(row, md) {
+  const bom = md?.bom || { components: [], parents: [] };
+  const models = md?.used_in_models || [];
+  const weeklyReq = models.reduce((sum, m) => sum + (m.qty_per_vehicle || 0) * (m.weekly_build || 0), 0);
+  const isVehicle = row.mtart === "FERT";
+  const aggParents = bom.parents.filter((p) => p.mtart === "HALB");
+  const fertParents = bom.parents.filter((p) => p.mtart === "FERT");
+
+  $("#bom-chips").innerHTML = [
+    metric("⛟", "Vehicle models fed", isVehicle ? "1" : nf.format(models.length),
+      isVehicle ? "This material is a finished vehicle" : models.length ? `${models.slice(0, 2).map((m) => m.name).join(", ")}${models.length > 2 ? ` +${models.length - 2} more` : ""}` : "Not fitted in any current model"),
+    metric("⚙", "Direct assemblies", nf.format(aggParents.length + fertParents.length),
+      bom.parents.length ? bom.parents.slice(0, 2).map((p) => p.name).join(", ") + (bom.parents.length > 2 ? ` +${bom.parents.length - 2}` : "") : isVehicle ? "Top of the BOM — nothing builds on it" : "No parent BOM found"),
+    metric("▦", "Weekly requirement", isVehicle ? `${nf.format(row.weekly_build || Math.round((md?.stats?.outbound_units || 0) / 8))} ${row.meins}` : `${nf.format(Math.round(weeklyReq))} ${row.meins}`,
+      "Driven by the committed weekly build program"),
+    metric("⌗", "Components below", nf.format(bom.components.length),
+      bom.components.length ? "Direct BOM lines — full tree in the structure below" : "Purchased part — nothing below it"),
+  ].join("");
+
+  // where-used flow: this part -> assemblies -> vehicle models
+  const flowCard = $("#bom-flow").closest(".detail-card");
+  if (isVehicle) {
+    flowCard.hidden = true;
+  } else if (!bom.parents.length && !models.length) {
+    flowCard.hidden = false;
+    $("#bom-flow").innerHTML = `<div class="empty-state">This material is not consumed by any current BOM — it does not feed a vehicle today.</div>`;
+  } else {
+    flowCard.hidden = false;
+    const selfCol = `<div class="bom-col"><p class="bom-col-label">This material</p><div class="bom-flow-chip self"><strong>${escapeHtml(row.name)}</strong><small>${escapeHtml(row.matnr)} · ${escapeHtml(mtartLabel[row.mtart] || row.mtart)}</small></div></div>`;
+    const midChips = aggParents.map((p) => `<div class="bom-flow-chip"><strong>${bomLink(p.matnr, p.name)}</strong><small>${nf.format(p.qty_per)} ${escapeHtml(row.meins)} per assembly</small></div>`).join("");
+    const fertChips = fertParents.map((p) => `<div class="bom-flow-chip direct"><strong>${bomLink(p.matnr, p.name)}</strong><small>direct fit · ${nf.format(p.qty_per)} per vehicle</small></div>`).join("");
+    const modelChips = models.map((m) => `<div class="bom-flow-chip model"><strong>${bomLink(m.matnr, m.name)}</strong><small>${nf.format(m.qty_per_vehicle)} per vehicle · ${nf.format(m.weekly_build)}/wk build</small></div>`).join("");
+    const cols = [selfCol];
+    if (midChips) cols.push(`<div class="bom-col"><p class="bom-col-label">Goes into assemblies</p>${midChips}${fertChips}</div>`);
+    else if (fertChips) cols.push(`<div class="bom-col"><p class="bom-col-label">Fitted directly</p>${fertChips}</div>`);
+    if (models.length && row.mtart !== "FERT") cols.push(`<div class="bom-col"><p class="bom-col-label">Ends up in vehicles</p>${modelChips || `<div class="empty-state">No active model demand.</div>`}</div>`);
+    $("#bom-flow").innerHTML = `<div class="bom-flow-grid ${cols.length === 2 ? "two" : ""}">${cols.join(`<span class="bom-arrow">→</span>`)}</div>`;
+  }
+
+  // models table
+  $("#bom-models-card").hidden = !models.length;
+  $("#bom-models-count").textContent = `${models.length} model${models.length === 1 ? "" : "s"}`;
+  if (models.length) {
+    $("#bom-models-head").innerHTML = `<tr><th>Vehicle model</th><th class="num">Qty per vehicle</th><th>Assembly path</th><th class="num">Weekly build</th><th class="num">Weekly need of this part</th><th>Dispatch yards</th></tr>`;
+    $("#bom-models-body").innerHTML = models.map((m) => `<tr>
+      <td><strong>${bomLink(m.matnr, m.name)}</strong><br><small>${escapeHtml(m.matnr)}</small></td>
+      <td class="num"><strong>${nf.format(m.qty_per_vehicle)}</strong> ${escapeHtml(row.meins)}</td>
+      <td>${m.via?.length ? escapeHtml(m.via.join(" → ")) : `<span class="status-pill status-healthy">Direct fit</span>`}</td>
+      <td class="num">${nf.format(m.weekly_build)} veh</td>
+      <td class="num"><strong>${nf.format(Math.round((m.qty_per_vehicle || 0) * (m.weekly_build || 0)))}</strong> ${escapeHtml(row.meins)}</td>
+      <td><small>${escapeHtml((m.customers || []).join(", ") || "—")}</small></td>
+    </tr>`).join("");
+  }
+
+  // downward component structure
+  const compCard = $("#bom-components-card");
+  compCard.hidden = false;
+  const renderNode = (n, depth) => `<div class="bom-node" style="--depth:${depth}">
+      <span class="bom-qty">${nf.format(n.qty_per)}×</span>
+      <div class="bom-node-copy"><strong>${bomLink(n.matnr, n.name)}</strong><small>${escapeHtml(n.matnr)}${n.supplier ? ` · ${escapeHtml(n.supplier)}` : ""}</small></div>
+      <span class="mtart-badge mtart-${escapeHtml(n.mtart)}">${escapeHtml(mtartLabel[n.mtart] || n.mtart)}</span>
+      <b class="bom-stock">${nf.format(n.stock)} ${escapeHtml(n.meins)} on hand</b>
+    </div>${(n.children || []).map((c) => renderNode(c, depth + 1)).join("")}`;
+  $("#bom-components").innerHTML = bom.components.length
+    ? `<div class="bom-tree">${bom.components.map((c) => renderNode(c, 0)).join("")}</div>`
+    : `<div class="empty-state">Purchased part — it arrives finished from the supplier, so there is no component structure below it.</div>`;
+
+  $$('[data-bom-jump]', $("#page-material")).forEach((b) => b.addEventListener("click", () => {
+    loadMaterial(b.dataset.bomJump);
+  }));
+}
+
+// ---------------------------------------------------------------- planned vs actual tab
+
+function varianceChip(delta) {
+  if (delta == null) return `<span class="status-pill">—</span>`;
+  if (delta < 0) return `<span class="status-pill status-ok">${nf.format(-delta)} d early</span>`;
+  if (delta === 0) return `<span class="status-pill status-ok">On time</span>`;
+  if (delta <= 2) return `<span class="status-pill status-buffer">+${nf.format(delta)} d late</span>`;
+  return `<span class="status-pill status-short">+${nf.format(delta)} d late</span>`;
+}
+
+function renderPlanVsActual(row, md) {
+  const pva = md?.plan_vs_actual;
+  const s = pva?.summary || {};
+  $("#pva-receipt-count").textContent = `${s.receipts || 0} receipts`;
+  if (!s.receipts) {
+    const note = s.beskz === "F"
+      ? "No goods-receipt history yet for this material — the scorecard fills in as deliveries land."
+      : "Produced in-house at Chakan — supplier planned-vs-actual doesn't apply. Plan adherence for the build lives in the day-by-day plan.";
+    $("#pva-metrics").innerHTML = "";
+    $("#pva-suppliers").innerHTML = `<div class="empty-state">${note}</div>`;
+    $("#pva-head").innerHTML = "";
+    $("#pva-body").innerHTML = `<tr><td><div class="empty-state">No receipts to compare.</div></td></tr>`;
+    return;
+  }
+  const varNote = s.actual_days != null && s.planned_days
+    ? (s.actual_days > s.planned_days ? `${nf.format(Math.round((s.actual_days - s.planned_days) * 10) / 10)} days slower than the master data plans` : "Within the planned lead time")
+    : "";
+  $("#pva-metrics").innerHTML = [
+    metric("◷", "Planned lead time", `${nf.format(s.planned_days)} days`, "PLIFZ — what SAP plans purchases with"),
+    metric("⚑", "Actual lead time", s.actual_days == null ? "—" : `${nf.format(s.actual_days)} days`, `Median across ${s.receipts} receipts${varNote ? ` · ${varNote}` : ""}`),
+    metric("✓", "On-time delivery", s.on_time_pct == null ? "—" : `${s.on_time_pct}%`, "Received on or before the promised schedule-line date"),
+    metric("▤", "Quantity fill", s.fill_pct == null ? "—" : `${s.fill_pct}%`, `${nf.format(s.qty_received)} of ${nf.format(s.qty_planned)} ${row.meins} received`),
+  ].join("");
+
+  const suppliers = pva.suppliers || [];
+  const maxDays = Math.max(1, ...suppliers.flatMap((v) => [v.planned_days || 0, v.actual_days || 0]));
+  $("#pva-suppliers").innerHTML = suppliers.map((v) => {
+    const tone = v.on_time_pct == null ? "buffer" : v.on_time_pct >= 90 ? "ok" : v.on_time_pct >= 75 ? "buffer" : "short";
+    const late = v.variance_days != null && v.variance_days > 2;
+    return `<div class="pva-supplier">
+      <div class="pva-supplier-id"><strong>${escapeHtml(v.supplier)}</strong><small>${escapeHtml(v.lifnr)} · ${v.receipts} receipts · last ${fmtDate(v.last_receipt)}</small></div>
+      <div class="pva-bars">
+        <div class="pva-bar-row"><span>Planned</span><div class="pva-bar"><i class="planned" style="width:${Math.round(100 * (v.planned_days || 0) / maxDays)}%"></i></div><b>${nf.format(v.planned_days)} d</b></div>
+        <div class="pva-bar-row"><span>Actual</span><div class="pva-bar"><i class="actual ${late ? "late" : ""}" style="width:${Math.round(100 * (v.actual_days || 0) / maxDays)}%"></i></div><b>${v.actual_days == null ? "—" : `${nf.format(v.actual_days)} d`}</b></div>
+      </div>
+      <div class="pva-supplier-meta">
+        <span class="status-pill status-${tone}">${v.on_time_pct == null ? "No dated receipts" : `${v.on_time_pct}% on time`}</span>
+        <small>${nf.format(v.qty_received)} of ${nf.format(v.qty_planned)} ${escapeHtml(row.meins)} delivered</small>
+      </div>
+    </div>`;
+  }).join("");
+
+  $("#pva-head").innerHTML = `<tr><th>Purchase order</th><th>Supplier</th><th>Ordered</th><th>Promised</th><th>Received</th><th>Promise kept?</th><th class="num">Qty ordered → received</th></tr>`;
+  $("#pva-body").innerHTML = (pva.receipts || []).map((r) => `<tr>
+    <td><strong>${escapeHtml(r.ebeln)}</strong></td>
+    <td><small>${escapeHtml(r.supplier)}</small></td>
+    <td>${r.ordered ? fmtDate(r.ordered) : "—"}</td>
+    <td>${r.promised ? fmtDate(r.promised) : "—"}</td>
+    <td><strong>${r.received ? fmtDate(r.received) : "—"}</strong></td>
+    <td>${varianceChip(r.delta_days)}</td>
+    <td class="num">${nf.format(r.qty_planned)} → <strong>${nf.format(r.qty_received)}</strong> ${escapeHtml(row.meins)}</td>
+  </tr>`).join("");
+}
+
+// ---------------------------------------------------------------- POs & in transit tab
+
+function renderPipeline(row, md) {
+  const pipe = md?.pipeline || { pos: [], orders: [] };
+  const asns = md?.asns || [];
+  const inTransit = asns.reduce((sum, a) => sum + (a.qty || 0), 0);
+  const onOrder = pipe.pos.reduce((sum, p) => sum + p.remaining, 0);
+  const overdue = pipe.pos.filter((p) => p.overdue && p.status !== "in_transit").length;
+  const value = pipe.pos.reduce((sum, p) => sum + (p.value_inr || 0), 0);
+  $("#pipeline-metrics").innerHTML = [
+    metric("▤", "Open purchase orders", nf.format(pipe.pos.length), pipe.pos.length ? `${fmtMoney(value)} still to receive` : "Nothing on order from suppliers"),
+    metric("⛟", "Units on order", `${nf.format(onOrder)} ${row.meins}`, "Across all open PO schedule lines"),
+    metric("➤", "In transit now", `${nf.format(inTransit)} ${row.meins}`, `${asns.length} shipment${asns.length === 1 ? "" : "s"} with an active ASN`),
+    metric("⚠", "Overdue POs", nf.format(overdue), overdue ? "Promised date already behind the MRP run" : "Everything inside its promised window"),
+  ].join("");
+
+  $("#pipeline-po-count").textContent = `${pipe.pos.length} open`;
+  $("#pipeline-pos").innerHTML = pipe.pos.length ? pipe.pos.map((p) => {
+    const pct = p.qty ? Math.min(100, Math.round(100 * p.received / p.qty)) : 0;
+    const chip = p.status === "in_transit"
+      ? `<span class="status-pill status-ok">In transit · ETA ${fmtDate(p.asn.eta, true)}</span>`
+      : p.status === "overdue"
+        ? `<span class="status-pill status-short">Overdue · was due ${fmtDate(p.next_due, true)}</span>`
+        : `<span class="status-pill status-healthy">Scheduled · due ${p.next_due ? fmtDate(p.next_due, true) : "—"}</span>`;
+    return `<div class="po-row ${p.status}">
+      <div class="po-id"><strong>PO ${escapeHtml(p.ebeln)}</strong><small>${escapeHtml(p.supplier)}${p.sto ? " · stock transfer" : ""}</small><small>Ordered ${p.ordered ? fmtDate(p.ordered) : "—"}${p.asn ? ` · ${escapeHtml(p.asn.carrier)} ${escapeHtml(p.asn.asn_id)}` : ""}</small></div>
+      <div class="po-progress">
+        <div class="po-track"><i style="width:${pct}%"></i></div>
+        <small>${nf.format(p.received)} of ${nf.format(p.qty)} ${escapeHtml(row.meins)} received · <strong>${nf.format(p.remaining)} open</strong>${p.lines.length > 1 ? ` · ${p.lines.length} schedule lines` : ""}</small>
+      </div>
+      <div class="po-meta"><strong>${fmtMoney(p.value_inr)}</strong>${chip}</div>
+    </div>`;
+  }).join("") : `<div class="empty-state">${row.mtart === "ROH" ? "No open purchase orders — new POs raised from the agent's call appear here the moment they are released." : "This material is built in-house — supply arrives from the production orders below, not from suppliers."}</div>`;
+
+  const orders = pipe.orders || [];
+  $("#pipeline-orders-card").hidden = !orders.length;
+  if (orders.length) {
+    $("#pipeline-orders-head").innerHTML = `<tr><th>Order</th><th>Type</th><th>Start</th><th>Finish</th><th class="num">Quantity</th><th>Status</th></tr>`;
+    $("#pipeline-orders-body").innerHTML = orders.map((o) => `<tr>
+      <td><strong>${escapeHtml(o.ref)}</strong></td>
+      <td>${o.kind === "production" ? "Production order" : "Planned order"}</td>
+      <td>${o.start ? fmtDate(o.start) : "—"}</td>
+      <td><strong>${o.finish ? fmtDate(o.finish) : "—"}</strong></td>
+      <td class="num"><strong>${nf.format(o.qty)}</strong> ${escapeHtml(row.meins)}</td>
+      <td>${o.kind === "production"
+        ? `<span class="status-pill status-ok">Firmed · on the shop floor</span>`
+        : `<span class="status-pill status-buffer">MRP proposal · not yet firmed</span>`}</td>
+    </tr>`).join("");
+  }
 }
 
 function drawInventoryChart(row) {
@@ -2370,14 +2723,29 @@ function bindEvents() {
   on("#daily-review", "click", runDailyReview);
   on("#network-search", "input", renderNetworkTable);
   on("#network-filter", "click", () => { app.networkRiskOnly = !app.networkRiskOnly; $("#network-filter").style.background = app.networkRiskOnly ? "var(--accent-soft)" : ""; renderNetworkTable(); });
+  on("#flt-status", "change", (e) => { app.filterStatus = e.target.value; renderNetworkTable(); });
+  on("#flt-supplier", "change", (e) => { app.filterSupplier = e.target.value; renderNetworkTable(); });
+  on("#flt-abc", "change", (e) => { app.abcFilter = e.target.value; renderNetworkTable(); });
+  on("#flt-linestop", "change", (e) => { app.filterLineStop = e.target.value; renderNetworkTable(); });
+  on("#flt-revenue", "change", (e) => { app.filterRevenue = e.target.value; renderNetworkTable(); });
+  on("#flt-clear", "click", () => {
+    app.filterStatus = app.filterSupplier = app.filterLineStop = app.filterRevenue = app.abcFilter = "";
+    app.networkRiskOnly = false;
+    $("#network-filter").style.background = "";
+    const search = $("#network-search");
+    if (search) search.value = "";
+    ["#flt-status", "#flt-supplier", "#flt-abc", "#flt-linestop", "#flt-revenue"]
+      .forEach((id) => { const el = $(id); if (el) el.value = ""; });
+    renderNetworkTable();
+  });
   $$('[data-network-tab]').forEach((button) => button.addEventListener("click", () => { app.networkTab = button.dataset.networkTab; $$('[data-network-tab]').forEach((x) => x.classList.toggle("active", x === button)); renderNetworkTable(); }));
   on("#material-select", "change", (event) => loadMaterial(event.target.value));
   on("#plant-select", "change", renderMaterial);
   $$('[data-material-tab]').forEach((button) => button.addEventListener("click", () => {
     app.materialTab = button.dataset.materialTab;
     $$('[data-material-tab]').forEach((x) => x.classList.toggle("active", x === button));
-    $("#material-overview").classList.toggle("active", app.materialTab === "overview");
-    $("#material-daily").classList.toggle("active", app.materialTab === "daily");
+    ["overview", "daily", "bom", "pva", "pipeline"].forEach((tab) =>
+      $(`#material-${tab}`).classList.toggle("active", app.materialTab === tab));
     if (app.materialTab === "overview") requestAnimationFrame(() => drawInventoryChart(selectedInventoryRow()));
   }));
   on("#ai-po-btn", "click", openPoDraftDialog);

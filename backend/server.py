@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import statistics
 import time
 from datetime import date, timedelta
 
@@ -257,6 +258,28 @@ def _leadtime_summary(rows: list[dict]) -> dict:
             "planning_gaps": planning_gaps, "delivery_risks": delivery_risks}
 
 
+def _line_impact(conn, results: dict, matnr: str, anchor: date) -> dict:
+    """Build-line exposure if nothing changes: the day the first build line
+    stops for lack of this material, every order line that starves, and the
+    committed sales revenue sitting behind those builds (via pegging)."""
+    res = results.get((matnr, agent.PLANT))
+    short = [dict(d, affected_qty=d["shortfall"])
+             for d in (res["demands"] if res else [])
+             if (d.get("shortfall") or 0) > 1e-9]
+    if not short:
+        return {"line_stop_days": None, "line_stop_date": "", "lines_affected": 0,
+                "revenue_blocked": 0.0, "stoppage": "LOW", "_lines": set(), "_sales": []}
+    tr = agent.trace_to_sales(conn, results, matnr, agent.PLANT, short, anchor)
+    first = min(d["date"] for d in short)
+    lines = {(o["kind"], o["nr"]) for o in tr["orders_hit"]}
+    # sales lines fed straight from this material count as stopped lines too
+    lines |= {("VC", f"{d['delnr']}/{d['delps']}") for d in short if d["delkz"] == "VC"}
+    return {"line_stop_days": max(0, (db.from_dats(first) - anchor).days),
+            "line_stop_date": first, "lines_affected": len(lines),
+            "revenue_blocked": tr["revenue"], "stoppage": tr["stoppage"],
+            "_lines": lines, "_sales": tr["sales"]}
+
+
 def _inventory(conn) -> dict:
     """Per-material stock-health board for the main plant, computed from the
     persisted MRP list (MDKP/MDTB) plus stock (MARD) and master data."""
@@ -366,6 +389,30 @@ def _inventory(conn) -> dict:
         row["asns"] = asns
         row["asn_covered"] = bool(cover)
         row["asn_cover"] = cover
+    # build-line exposure: re-run MRP in memory and peg every uncovered demand
+    # up to the build lines and sales orders it starves
+    anchor_d = db.from_dats(as_of) if as_of else date.today()
+    mrp_results = mrp_engine.run_mrp(conn, today=anchor_d, persist=False)
+    all_lines: set = set()
+    sales_seen: dict[str, float] = {}
+    first_stop = None
+    for row in out:
+        lt = row.get("lead_time") or {}
+        row["supplier"] = lt.get("supplier") or ""
+        row["lifnr"] = lt.get("lifnr") or ""
+        impact = _line_impact(conn, mrp_results, row["matnr"], anchor_d)
+        all_lines |= impact.pop("_lines")
+        for s in impact.pop("_sales"):
+            key = f"{s['vbeln']}/{s['posnr']}"
+            sales_seen[key] = max(sales_seen.get(key, 0.0), s["value"] or 0.0)
+        row.update(impact)
+        if row["line_stop_days"] is not None:
+            first_stop = (row["line_stop_days"] if first_stop is None
+                          else min(first_stop, row["line_stop_days"]))
+    line_impact = {"days_to_line_stop": first_stop,
+                   "lines_affected": len(all_lines),
+                   "revenue_blocked": round(sum(sales_seen.values()), 2),
+                   "sales_lines": len(sales_seen)}
     out.sort(key=lambda r: (INV_STATUSES.index(r["status"]),
                             r["cover_days"] if r["cover_days"] is not None else 1e9))
     lead_summary = _leadtime_summary(lead_times)
@@ -373,7 +420,7 @@ def _inventory(conn) -> dict:
     return {"rows": out, "summary": summary, "total": len(out),
             "total_value": round(total_value, 2), "as_of": as_of,
             "lead_times": lead_summary, "today": today,
-            "abc": _abc_summary(out),
+            "abc": _abc_summary(out), "line_impact": line_impact,
             "decisions": _inventory_decisions(out, as_of)}
 
 
@@ -1564,6 +1611,177 @@ def _material_usage(conn, matnr: str, werks: str = agent.PLANT) -> list[dict]:
     return sorted(models.values(), key=lambda m: (-m["weekly_build"], m["matnr"]))
 
 
+def _material_bom(conn, matnr: str, werks: str = agent.PLANT) -> dict:
+    """Downward BOM explosion plus direct where-used parents for one material."""
+    def explode(parent: str, depth: int, seen: frozenset) -> list[dict]:
+        if depth > 4 or parent in seen:
+            return []
+        rows = db.rows(conn, """SELECT s.IDNRK, s.MENGE, s.MEINS FROM MAST m
+            JOIN STPO s ON s.STLNR=m.STLNR
+            WHERE m.MATNR=? AND m.WERKS=? ORDER BY s.POSNR""", (parent, werks))
+        out = []
+        for r in rows:
+            child = r["IDNRK"]
+            mara = db.one(conn, "SELECT MTART, MEINS FROM MARA WHERE MATNR=?",
+                          (child,)) or {}
+            st = db.one(conn, "SELECT SUM(LABST) AS L FROM MARD WHERE MATNR=? "
+                              "AND WERKS=?", (child, werks)) or {}
+            node = {"matnr": child, "name": agent.maktx(conn, child),
+                    "mtart": mara.get("MTART", ""),
+                    "qty_per": round(r["MENGE"] or 0, 3),
+                    "meins": r["MEINS"] or mara.get("MEINS", "ST"),
+                    "stock": round(st.get("L") or 0, 1)}
+            if node["mtart"] == "ROH":
+                lifnr = supply_planner.last_vendor(conn, child)
+                node["supplier"] = agent.vendor_name(conn, lifnr) if lifnr else ""
+            node["children"] = explode(child, depth + 1, seen | {parent})
+            out.append(node)
+        return out
+
+    parents = db.rows(conn, """SELECT m.MATNR, s.MENGE, a.MTART FROM MAST m
+        JOIN STPO s ON s.STLNR=m.STLNR JOIN MARA a ON a.MATNR=m.MATNR
+        WHERE m.WERKS=? AND s.IDNRK=? ORDER BY a.MTART, m.MATNR""", (werks, matnr))
+    return {
+        "components": explode(matnr, 0, frozenset()),
+        "parents": [{"matnr": p["MATNR"], "name": agent.maktx(conn, p["MATNR"]),
+                     "mtart": p["MTART"], "qty_per": round(p["MENGE"] or 0, 3)}
+                    for p in parents],
+    }
+
+
+def _plan_vs_actual(conn, matnr: str, werks: str = agent.PLANT) -> dict:
+    """Supplier promise-keeping for one material: EKET planned dates and
+    quantities versus EKBE goods-receipt reality, per supplier and per receipt."""
+    marc = db.one(conn, "SELECT BESKZ, PLIFZ FROM MARC WHERE MATNR=? AND WERKS=?",
+                  (matnr, werks)) or {}
+    planned_days = float(marc.get("PLIFZ") or 0)
+    recs = db.rows(conn, """
+        SELECT b.EBELN, b.BUDAT, b.MENGE AS RCV, k.LIFNR, k.BEDAT,
+               (SELECT MIN(e.EINDT) FROM EKET e
+                 WHERE e.EBELN=b.EBELN AND e.EBELP=b.EBELP) AS EINDT,
+               (SELECT SUM(e.MENGE) FROM EKET e
+                 WHERE e.EBELN=b.EBELN AND e.EBELP=b.EBELP) AS PLN
+        FROM EKBE b JOIN EKKO k ON k.EBELN=b.EBELN
+        WHERE b.MATNR=? AND b.WERKS=? AND b.BEWTP='E' AND k.LIFNR != ''
+        ORDER BY b.BUDAT DESC""", (matnr, werks))
+    receipts, by_vendor = [], {}
+    for r in recs:
+        delta = (db.from_dats(r["BUDAT"]) - db.from_dats(r["EINDT"])).days \
+            if r["EINDT"] and r["BUDAT"] else None
+        lead = (db.from_dats(r["BUDAT"]) - db.from_dats(r["BEDAT"])).days \
+            if r["BEDAT"] and r["BUDAT"] else None
+        receipts.append({
+            "ebeln": r["EBELN"], "lifnr": r["LIFNR"],
+            "supplier": agent.vendor_name(conn, r["LIFNR"]),
+            "ordered": r["BEDAT"] or "", "promised": r["EINDT"] or "",
+            "received": r["BUDAT"] or "", "delta_days": delta, "lead_days": lead,
+            "qty_planned": round(r["PLN"] or 0, 1),
+            "qty_received": round(r["RCV"] or 0, 1)})
+        s = by_vendor.setdefault(r["LIFNR"], {
+            "leads": [], "deltas": [], "on_time": 0, "n": 0,
+            "qty_planned": 0.0, "qty_received": 0.0, "last": ""})
+        s["n"] += 1
+        if lead is not None:
+            s["leads"].append(lead)
+        if delta is not None:
+            s["deltas"].append(delta)
+            if delta <= 0:
+                s["on_time"] += 1
+        s["qty_planned"] += r["PLN"] or 0
+        s["qty_received"] += r["RCV"] or 0
+        s["last"] = max(s["last"], r["BUDAT"] or "")
+    suppliers = []
+    for lifnr, s in by_vendor.items():
+        actual = statistics.median(s["leads"]) if s["leads"] else None
+        suppliers.append({
+            "lifnr": lifnr, "supplier": agent.vendor_name(conn, lifnr),
+            "receipts": s["n"], "planned_days": planned_days,
+            "actual_days": round(actual, 1) if actual is not None else None,
+            "variance_days": round(actual - planned_days, 1)
+            if actual is not None and planned_days else None,
+            "on_time_pct": round(100 * s["on_time"] / len(s["deltas"]))
+            if s["deltas"] else None,
+            "avg_slip_days": round(sum(s["deltas"]) / len(s["deltas"]), 1)
+            if s["deltas"] else None,
+            "qty_planned": round(s["qty_planned"], 1),
+            "qty_received": round(s["qty_received"], 1),
+            "last_receipt": s["last"]})
+    suppliers.sort(key=lambda s: -s["receipts"])
+    all_leads = [r["lead_days"] for r in receipts if r["lead_days"] is not None]
+    all_deltas = [r["delta_days"] for r in receipts if r["delta_days"] is not None]
+    qty_planned = sum(r["qty_planned"] for r in receipts)
+    qty_received = sum(r["qty_received"] for r in receipts)
+    summary = {
+        "beskz": marc.get("BESKZ", ""), "planned_days": planned_days,
+        "actual_days": round(statistics.median(all_leads), 1) if all_leads else None,
+        "on_time_pct": round(100 * sum(1 for d in all_deltas if d <= 0)
+                             / len(all_deltas)) if all_deltas else None,
+        "receipts": len(receipts),
+        "qty_planned": round(qty_planned, 1),
+        "qty_received": round(qty_received, 1),
+        "fill_pct": round(100 * qty_received / qty_planned) if qty_planned else None,
+    }
+    return {"summary": summary, "suppliers": suppliers, "receipts": receipts[:14]}
+
+
+def _supply_pipeline(conn, matnr: str, werks: str, as_of: str) -> dict:
+    """Everything already on order for a material: open POs with schedule-line
+    progress, the in-transit shipment on each, and (for in-house parts) open
+    production and planned orders."""
+    _ensure_asns(conn)
+    pos = []
+    items = db.rows(conn, """SELECT p.EBELN, p.EBELP, p.MENGE, p.MEINS, p.NETPR,
+               k.LIFNR, k.BEDAT, k.BSART, k.RESWK
+        FROM EKPO p JOIN EKKO k ON k.EBELN=p.EBELN
+        WHERE p.MATNR=? AND p.WERKS=? AND IFNULL(p.LOEKZ,'')=''
+          AND IFNULL(p.ELIKZ,'')='' ORDER BY k.BEDAT""", (matnr, werks))
+    for it in items:
+        lines = db.rows(conn, "SELECT EINDT, MENGE, IFNULL(WEMNG,0) AS WEMNG "
+                              "FROM EKET WHERE EBELN=? AND EBELP=? ORDER BY EINDT",
+                        (it["EBELN"], it["EBELP"]))
+        total = sum(l["MENGE"] or 0 for l in lines) or (it["MENGE"] or 0)
+        received = sum(l["WEMNG"] for l in lines)
+        remaining = max(0.0, total - received)
+        if remaining <= 0:
+            continue
+        open_lines = [l for l in lines if (l["MENGE"] or 0) > l["WEMNG"]]
+        next_due = min((l["EINDT"] for l in open_lines if l["EINDT"]), default="")
+        overdue = bool(next_due and as_of and next_due < as_of)
+        asn = db.one(conn, "SELECT * FROM ZASN WHERE EBELN=? AND MATNR=? AND "
+                           "STATUS='in_transit'", (it["EBELN"], matnr))
+        supplier = (agent.vendor_name(conn, it["LIFNR"]) if it["LIFNR"]
+                    else f"Plant {it['RESWK']} transfer" if it["RESWK"] else "—")
+        pos.append({
+            "ebeln": it["EBELN"], "supplier": supplier, "bsart": it["BSART"],
+            "sto": bool(it["RESWK"]), "ordered": it["BEDAT"] or "",
+            "qty": round(total, 1), "received": round(received, 1),
+            "remaining": round(remaining, 1), "meins": it["MEINS"],
+            "next_due": next_due, "overdue": overdue,
+            "status": "in_transit" if asn else "overdue" if overdue else "scheduled",
+            "value_inr": round(remaining * (it["NETPR"] or 0), 2),
+            "asn": {"asn_id": asn["ASN_ID"], "eta": asn["ETA"],
+                    "carrier": asn["CARRIER"], "qty": asn["QTY"]} if asn else None,
+            "lines": [{"eindt": l["EINDT"], "qty": round(l["MENGE"] or 0, 1),
+                       "received": round(l["WEMNG"], 1)} for l in lines]})
+    orders = []
+    for r in db.rows(conn, """SELECT k.AUFNR, k.GSTRP, k.GLTRP, k.GAMNG,
+               IFNULL(p.WEMNG,0) AS DLV FROM AFKO k
+        LEFT JOIN AFPO p ON p.AUFNR=k.AUFNR
+        WHERE k.PLNBEZ=? AND IFNULL(p.ELIKZ,'')='' ORDER BY k.GLTRP""", (matnr,)):
+        orders.append({"kind": "production", "ref": r["AUFNR"],
+                       "start": r["GSTRP"] or "", "finish": r["GLTRP"] or "",
+                       "qty": round(r["GAMNG"] or 0, 1),
+                       "delivered": round(r["DLV"], 1)})
+    for r in db.rows(conn, "SELECT PLNUM, PSTTR, PEDTR, GSMNG FROM PLAF "
+                           "WHERE MATNR=? AND PLWRK=? ORDER BY PEDTR",
+                     (matnr, werks)):
+        orders.append({"kind": "planned", "ref": r["PLNUM"],
+                       "start": r["PSTTR"] or "", "finish": r["PEDTR"] or "",
+                       "qty": round(r["GSMNG"] or 0, 1), "delivered": 0})
+    orders.sort(key=lambda o: o["finish"] or "99999999")
+    return {"pos": pos, "orders": orders}
+
+
 def _demand_source(conn, element: dict, usage: list[dict]) -> tuple[str, list[dict]]:
     """Explain which assembly/model creates one MD04 demand line."""
     if element["DELKZ"] == "VC":
@@ -1705,6 +1923,9 @@ def _md04(conn, matnr: str, werks: str = "1000") -> dict:
     stats = _material_stats(conn, matnr, werks, tb)
     return {"header": kp, "maktx": agent.maktx(conn, matnr), "elements": tb,
             "used_in_models": usage, "lead_time": lead_time,
+            "bom": _material_bom(conn, matnr, werks),
+            "plan_vs_actual": _plan_vs_actual(conn, matnr, werks),
+            "pipeline": _supply_pipeline(conn, matnr, werks, kp["DSDAT"] or ""),
             "asns": asns, "asn_cover": asn_cover,
             "recommendations": _material_recommendations(conn, matnr, lead_time,
                                                          asn_cover, stats,

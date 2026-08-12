@@ -8,7 +8,7 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23e85a30'/%3E%3Ctext x='16' y='22' font-family='Arial' font-size='17' font-weight='800' fill='white' text-anchor='middle'%3EC%3C/text%3E%3C/svg%3E">
   <link rel="preconnect" href="https://api.fontshare.com">
   <link href="https://api.fontshare.com/v2/css?f[]=satoshi@400,500,600,700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/styles.css?v=18">
+  <link rel="stylesheet" href="/static/styles.css?v=19">
 </head>
 <body>
   <div class="app-shell">
@@ -60,6 +60,7 @@
             <button class="text-button" data-route="material">Open material workbench <span>→</span></button>
           </div>
           <div class="metric-grid" id="network-metrics"></div>
+          <div class="metric-grid impact" id="impact-metrics"></div>
 
           <section class="section-card risk-card">
             <div class="section-heading">
@@ -71,7 +72,6 @@
           <section class="section-card deepdive-card">
             <div class="section-heading deep-head">
               <div><span class="section-index dark">03</span><div><h2>Projection explorer</h2><p>Each material’s next 60 days, with the right agent already picked for the fix.</p></div></div>
-              <div class="table-tools"><label class="search-box">⌕<input id="network-search" type="search" placeholder="Search material"></label><button class="icon-button" id="network-filter" title="Show risks only">≡</button></div>
             </div>
             <div class="subtabs" id="network-tabs">
               <button class="active" data-network-tab="all">Whole network</button>
@@ -79,6 +79,36 @@
               <button data-network-tab="stockout">Run-out risk</button>
               <button data-network-tab="supply">Coverage</button>
               <button data-network-tab="map">Network map</button>
+            </div>
+            <div class="filter-bar" id="network-filterbar">
+              <label class="search-box grow">⌕<input id="network-search" type="search" placeholder="Search material, code, or supplier"></label>
+              <select class="filter-select" id="flt-status" aria-label="Filter by status">
+                <option value="">Status · All</option>
+                <option value="critical">Stock-out risk</option>
+                <option value="below_safety">Below safety</option>
+                <option value="supply_late">Supply late</option>
+                <option value="excess">Excess</option>
+                <option value="healthy">Healthy</option>
+              </select>
+              <select class="filter-select" id="flt-supplier" aria-label="Filter by supplier"><option value="">Supplier · All</option></select>
+              <select class="filter-select" id="flt-abc" aria-label="Filter by ABC class">
+                <option value="">ABC · All</option>
+                <option value="A">Class A</option>
+                <option value="B">Class B</option>
+                <option value="C">Class C</option>
+              </select>
+              <select class="filter-select" id="flt-linestop" aria-label="Filter by days to line stop">
+                <option value="">Line stop · Any</option>
+                <option value="3">Stops ≤ 3 days</option>
+                <option value="7">Stops ≤ 7 days</option>
+                <option value="14">Stops ≤ 14 days</option>
+              </select>
+              <select class="filter-select" id="flt-revenue" aria-label="Filter by revenue blocked">
+                <option value="">Revenue · Any</option>
+                <option value="blocked">Revenue blocked</option>
+              </select>
+              <button class="icon-button" id="network-filter" title="Show risks only">≡</button>
+              <button class="text-button" id="flt-clear" hidden>Clear ×</button>
             </div>
             <div class="abc-strip" id="abc-strip"></div>
             <div class="table-wrap" id="network-table-wrap">
@@ -111,6 +141,9 @@
               <div class="subtabs material-tabs">
                 <button class="active" data-material-tab="overview">Position &amp; 60-day plan</button>
                 <button data-material-tab="daily">Day-by-day plan</button>
+                <button data-material-tab="bom">BOM explosion</button>
+                <button data-material-tab="pva">Planned vs actual</button>
+                <button data-material-tab="pipeline">POs &amp; in transit</button>
               </div>
 
               <div class="material-pane active" id="material-overview">
@@ -118,10 +151,6 @@
                 <section class="chart-card">
                   <div class="chart-head"><div><h3>60-day plan</h3><p>Straight from the planning system — planned balance, receipts, and consumption.</p></div><div class="chart-tools"><label class="check-label"><input type="checkbox" id="oos-toggle" checked> Mark stock-out level</label><div class="chart-legend"><span><i class="line inventory"></i>Projected balance</span><span><i class="line po"></i>Purchase order</span><span><i class="line production"></i>Production receipt</span><span><i class="line safety"></i>Safety stock</span><span><i class="dot shortage"></i>Stock-out</span></div></div></div>
                   <canvas id="inventory-chart" height="240" aria-label="Projected inventory timeline"></canvas>
-                </section>
-                <section class="detail-card asn-tracker-card">
-                  <div class="detail-head"><div><h3>Active shipments · ASN tracking</h3><p>Advance shipping notices in transit for this material, live against the plan.</p></div><span class="status-pill status-ok" id="asn-count">0 in transit</span></div>
-                  <div id="asn-tracker"></div>
                 </section>
                 <div class="two-column-detail">
                   <section class="detail-card"><div class="detail-head"><div><h3>Stock elsewhere in the network</h3><p>What the agent could move here instead of buying.</p></div><button class="text-button" data-route="rebalance">Ask Rebalance <span>→</span></button></div><div id="other-locations"></div></section>
@@ -132,6 +161,50 @@
               <div class="material-pane" id="material-daily">
                 <div class="daily-hero"><div><span class="ai-badge">✦ AI daily brief</span><h3 id="daily-brief-title">Today’s inventory plan</h3><p id="daily-brief-copy"></p></div><button class="primary-button" id="daily-action">Take recommended action</button></div>
                 <div class="table-wrap"><table class="data-table daily-table daily-pivot"><thead id="daily-head"></thead><tbody id="daily-body"></tbody></table></div>
+              </div>
+
+              <div class="material-pane" id="material-bom">
+                <div class="metric-grid compact four" id="bom-chips"></div>
+                <section class="detail-card">
+                  <div class="detail-head"><div><h3 id="bom-flow-title">Where this part goes</h3><p id="bom-flow-sub">BOM explosion — from this material up to the vehicles that consume it.</p></div></div>
+                  <div id="bom-flow"></div>
+                </section>
+                <section class="detail-card" id="bom-models-card">
+                  <div class="detail-head"><div><h3>Vehicle models that need this part</h3><p>Quantity per vehicle, the assembly path it travels through, and the weekly build that drives demand.</p></div><span class="status-pill status-ok" id="bom-models-count">0 models</span></div>
+                  <div class="table-wrap"><table class="data-table"><thead id="bom-models-head"></thead><tbody id="bom-models-body"></tbody></table></div>
+                </section>
+                <section class="detail-card" id="bom-components-card">
+                  <div class="detail-head"><div><h3>Component structure</h3><p>Downward explosion — what goes into building one unit.</p></div></div>
+                  <div id="bom-components"></div>
+                </section>
+              </div>
+
+              <div class="material-pane" id="material-pva">
+                <div class="metric-grid compact four" id="pva-metrics"></div>
+                <section class="detail-card">
+                  <div class="detail-head"><div><h3>Supplier scorecard</h3><p>Planned lead time in SAP versus what each supplier actually delivers.</p></div></div>
+                  <div id="pva-suppliers"></div>
+                </section>
+                <section class="detail-card">
+                  <div class="detail-head"><div><h3>Receipt history · promise vs delivery</h3><p>Each goods receipt against the schedule-line date the supplier committed to.</p></div><span class="status-pill status-ok" id="pva-receipt-count">0 receipts</span></div>
+                  <div class="table-wrap"><table class="data-table"><thead id="pva-head"></thead><tbody id="pva-body"></tbody></table></div>
+                </section>
+              </div>
+
+              <div class="material-pane" id="material-pipeline">
+                <div class="metric-grid compact four" id="pipeline-metrics"></div>
+                <section class="detail-card asn-tracker-card">
+                  <div class="detail-head"><div><h3>Active shipments · ASN tracking</h3><p>Advance shipping notices in transit for this material, live against the plan.</p></div><span class="status-pill status-ok" id="asn-count">0 in transit</span></div>
+                  <div id="asn-tracker"></div>
+                </section>
+                <section class="detail-card">
+                  <div class="detail-head"><div><h3>Existing purchase orders</h3><p>Every open PO line — what was ordered, what has landed, and what is still on the road or on the books.</p></div><span class="status-pill status-ok" id="pipeline-po-count">0 open</span></div>
+                  <div id="pipeline-pos"></div>
+                </section>
+                <section class="detail-card" id="pipeline-orders-card">
+                  <div class="detail-head"><div><h3>Production &amp; planned orders</h3><p>In-house supply already scheduled for this material.</p></div></div>
+                  <div class="table-wrap"><table class="data-table"><thead id="pipeline-orders-head"></thead><tbody id="pipeline-orders-body"></tbody></table></div>
+                </section>
               </div>
             </div>
           </div>
@@ -252,6 +325,6 @@
   </aside>
 
   <div class="toast-region" id="toast-region" aria-live="polite"></div>
-  <script src="/static/app.js?v=18"></script>
+  <script src="/static/app.js?v=19"></script>
 </body>
 </html>
