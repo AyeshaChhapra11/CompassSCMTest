@@ -355,6 +355,11 @@ tr.asn-covered td { background: #fbfdf9; }
 .mtart-ROH { background: var(--green-soft); color: var(--green); }
 
 /* ---- material workbench: planned vs actual ---- */
+#pva-chart-card { margin-top: 14px; }
+#pva-chart { display: block; width: 100%; height: 220px; margin-top: 8px; }
+.chart-legend i.pva-actual { background: var(--blue); }
+.chart-legend i.pva-planned { background: var(--amber); border-top: 1px dashed white; }
+.chart-legend em { font-style: normal; }
 .pva-supplier { display: grid; grid-template-columns: 200px 1fr 200px; gap: 18px; align-items: center; padding: 13px 4px; border-top: 1px solid var(--line); }
 .pva-supplier:first-child { border-top: 0; margin-top: 6px; }
 .pva-supplier-id strong { font-size: 12px; display: block; }

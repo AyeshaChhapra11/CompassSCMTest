@@ -913,9 +913,9 @@ function renderBomTab(row, md) {
     </tr>`).join("");
   }
 
-  // downward component structure
+  // downward component structure (purchased parts have none — hide the card)
   const compCard = $("#bom-components-card");
-  compCard.hidden = false;
+  compCard.hidden = !bom.components.length;
   const renderNode = (n, depth) => `<div class="bom-node" style="--depth:${depth}">
       <span class="bom-qty">${nf.format(n.qty_per)}×</span>
       <div class="bom-node-copy"><strong>${bomLink(n.matnr, n.name)}</strong><small>${escapeHtml(n.matnr)}${n.supplier ? ` · ${escapeHtml(n.supplier)}` : ""}</small></div>
@@ -954,6 +954,13 @@ function renderPlanVsActual(row, md) {
     ? "Each finished order against the completion date the plan promised."
     : "Each goods receipt against the schedule-line date the supplier committed to.";
   $("#pva-receipt-count").textContent = `${s.receipts || 0} ${production ? "orders" : "receipts"}`;
+  $("#pva-chart-card").hidden = !s.receipts;
+  $("#pva-chart-title").textContent = production ? "Cycle time · planned vs actual" : "Lead time · planned vs actual";
+  $("#pva-chart-sub").textContent = production
+    ? "Each completed order's start-to-finish days against the planned cycle."
+    : "Each receipt's actual lead time against the planning value in SAP.";
+  $("#pva-legend-actual").textContent = production ? "Actual cycle time" : "Actual lead time";
+  $("#pva-legend-planned").textContent = production ? "Planned · DZEIT" : "Planned · PLIFZ";
   if (!s.receipts) {
     const note = s.beskz === "F"
       ? "No goods-receipt history yet for this material — the scorecard fills in as deliveries land."
@@ -1009,6 +1016,62 @@ function renderPlanVsActual(row, md) {
     <td>${varianceChip(r.delta_days)}</td>
     <td class="num">${nf.format(r.qty_planned)} → <strong>${nf.format(r.qty_received)}</strong> ${escapeHtml(row.meins)}</td>
   </tr>`).join("");
+  requestAnimationFrame(() => drawPvaChart(row, md));
+}
+
+function drawPvaChart(row, md) {
+  const canvas = $("#pva-chart");
+  if (!canvas || !$("#material-pva").classList.contains("active")) return;
+  const pva = md?.plan_vs_actual;
+  const planned = pva?.summary?.planned_days || 0;
+  const pts = [...(pva?.receipts || [])]
+    .filter((r) => r.lead_days != null)
+    .sort((a, b) => (a.ordered || "").localeCompare(b.ordered || ""));
+  const rect = canvas.getBoundingClientRect();
+  if (!rect.width || !pts.length) return;
+  const ratio = window.devicePixelRatio || 1;
+  canvas.width = rect.width * ratio;
+  canvas.height = 220 * ratio;
+  const ctx = canvas.getContext("2d");
+  ctx.scale(ratio, ratio);
+  const w = rect.width, h = 220, pad = { l: 40, r: 18, t: 16, b: 28 };
+  const values = pts.map((p) => p.lead_days).concat(planned ? [planned] : []);
+  let min = Math.min(...values, 0), max = Math.max(...values);
+  const range = Math.max(1, max - min);
+  min = Math.max(0, min - range * .15); max += range * .15;
+  const x = (i) => pad.l + (pts.length === 1 ? .5 : i / (pts.length - 1)) * (w - pad.l - pad.r);
+  const y = (v) => pad.t + (max - v) / (max - min) * (h - pad.t - pad.b);
+  ctx.font = "9px Satoshi, sans-serif";
+  ctx.fillStyle = "#929097"; ctx.strokeStyle = "#ecebeb"; ctx.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const val = max - ((max - min) * i / 4);
+    ctx.beginPath(); ctx.moveTo(pad.l, y(val)); ctx.lineTo(w - pad.r, y(val)); ctx.stroke();
+    ctx.fillText(`${Math.round(val)}d`, 4, y(val) + 3);
+  }
+  if (planned) {
+    ctx.strokeStyle = "#b86b14"; ctx.lineWidth = 2; ctx.setLineDash([5, 4]);
+    ctx.beginPath(); ctx.moveTo(pad.l, y(planned)); ctx.lineTo(w - pad.r, y(planned)); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  ctx.strokeStyle = "#2f66d0"; ctx.lineWidth = 2; ctx.lineJoin = "round"; ctx.lineCap = "round";
+  ctx.beginPath();
+  pts.forEach((p, i) => i ? ctx.lineTo(x(i), y(p.lead_days)) : ctx.moveTo(x(i), y(p.lead_days)));
+  ctx.stroke();
+  pts.forEach((p, i) => {
+    ctx.fillStyle = "#2f66d0";
+    ctx.beginPath(); ctx.arc(x(i), y(p.lead_days), 3.5, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(x(i), y(p.lead_days), 3.5, 0, Math.PI * 2); ctx.stroke();
+  });
+  // selective direct labels: only the worst receipt gets its number
+  const worst = pts.reduce((a, b) => (b.lead_days > a.lead_days ? b : a), pts[0]);
+  const wi = pts.indexOf(worst);
+  ctx.fillStyle = "#1d1d1f"; ctx.textAlign = "center"; ctx.font = "700 9px Satoshi, sans-serif";
+  ctx.fillText(`${worst.lead_days}d`, x(wi), y(worst.lead_days) - 8);
+  ctx.font = "9px Satoshi, sans-serif"; ctx.fillStyle = "#929097";
+  [...new Set([0, Math.floor((pts.length - 1) / 2), pts.length - 1])].forEach((i) =>
+    ctx.fillText(fmtDate(pts[i].received || pts[i].ordered, true), x(i), h - 9));
+  ctx.textAlign = "left";
 }
 
 // ---------------------------------------------------------------- POs & in transit tab
@@ -2759,6 +2822,7 @@ function bindEvents() {
     ["overview", "daily", "bom", "pva", "pipeline"].forEach((tab) =>
       $(`#material-${tab}`).classList.toggle("active", app.materialTab === tab));
     if (app.materialTab === "overview") requestAnimationFrame(() => drawInventoryChart(selectedInventoryRow()));
+    if (app.materialTab === "pva") requestAnimationFrame(() => drawPvaChart(selectedInventoryRow(), app.materialDetail));
   }));
   on("#ai-po-btn", "click", openPoDraftDialog);
   on("#send-to-resolution", "click", () => { gotoRoute("resolution"); toast("Material actions are filtered into the shared workspace.", "Resolution Hub"); });

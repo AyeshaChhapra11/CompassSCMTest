@@ -719,6 +719,67 @@ def main(db_path: str | None = None, today: date | None = None) -> None:
                                      "DGLTP": d(off), "LTRMI": d(off + slip),
                                      "DAUAT": "PP01", "ELIKZ": "X"})
 
+    # ---------------- demo showcase: AG-BATT-PK35 ----------------
+    # The battery pack exercises every workbench facet at once: EV vehicles
+    # above it and cell modules below it in the BOM, built in-house on the
+    # (chronically late) battery line, AND co-packed by Orion Mobility (V004)
+    # under a capacity contract — with eight receipts of co-pack history, an
+    # open PO mid-delivery, and shipments on the road. PLIFZ carries the
+    # co-pack lead time so planned-vs-actual has a planning value to beat.
+    DEMO = "AG-BATT-PK35"
+    demo_price = 62000
+    demo_plifz = 14
+    demo_lifnr = "V004"
+    conn.execute("UPDATE MARC SET PLIFZ=? WHERE MATNR=? AND WERKS=?",
+                 (demo_plifz, DEMO, PLANT))
+    dw = halb_weekly[DEMO]
+
+    def demo_ekko(ebeln, bedat_off):
+        db.insert(conn, "EKKO", {"EBELN": ebeln, "BUKRS": "1000", "BSTYP": "F",
+                                 "BSART": "NB", "LIFNR": demo_lifnr, "RESWK": "",
+                                 "EKORG": "1000", "EKGRP": "001", "WAERS": "INR",
+                                 "BEDAT": d(bedat_off), "AEDAT": d(bedat_off),
+                                 "ERNAM": "MRP", "ZTERM": "N030", "STATU": "",
+                                 "FRGKE": "R"})
+
+    def demo_ekpo(ebeln, qty, elikz):
+        db.insert(conn, "EKPO", {"EBELN": ebeln, "EBELP": "00010", "MATNR": DEMO,
+                                 "WERKS": PLANT, "LGORT": LGORT, "MENGE": qty,
+                                 "MEINS": "ST", "NETPR": demo_price, "PEINH": 1,
+                                 "NETWR": round(qty * demo_price, 2),
+                                 "ELIKZ": elikz, "LOEKZ": "", "PSTYP": "0",
+                                 "KNTTP": "", "MATKL": "HA", "PLIFZ": demo_plifz})
+
+    # co-pack receipt history: on time in even months, slipping in odd ones
+    for j, bedat_off in enumerate(HIST_OFFSETS):
+        qty = round(0.8 * dw)
+        actual_lt = demo_plifz + (1 + j % 4 if j % 2 else -1)
+        ebeln = ids.next("ebeln_hist", 10)
+        demo_ekko(ebeln, bedat_off)
+        demo_ekpo(ebeln, qty, "X")
+        db.insert(conn, "EKET", {"EBELN": ebeln, "EBELP": "00010", "ETENR": "0001",
+                                 "EINDT": d(bedat_off + demo_plifz),
+                                 "SLFDT": d(bedat_off + demo_plifz),
+                                 "MENGE": qty, "WEMNG": qty, "BANFN": "", "BNFPO": ""})
+        db.insert(conn, "EKBE", {"EBELN": ebeln, "EBELP": "00010", "ZEKKN": "00",
+                                 "VGABE": "1", "GJAHR": str(today.year),
+                                 "BELNR": f"51000{ebeln[-4:]}", "BUZEI": "0001",
+                                 "BEWTP": "E", "BWART": "101",
+                                 "BUDAT": d(bedat_off + actual_lt), "MENGE": qty,
+                                 "DMBTR": round(qty * demo_price, 2), "SHKZG": "S",
+                                 "MATNR": DEMO, "WERKS": PLANT})
+
+    # open co-pack PO: first schedule line landed, one on the road, one booked
+    demo_q = round(0.5 * dw)
+    ebeln = ids.next("ebeln_open", 10)
+    demo_ekko(ebeln, -16)
+    demo_ekpo(ebeln, 3 * demo_q, "")
+    for k, (off, wemng) in enumerate(((-2, demo_q), (9, 0), (26, 0)), start=1):
+        db.insert(conn, "EKET", {"EBELN": ebeln, "EBELP": "00010",
+                                 "ETENR": f"{k:04d}", "EINDT": d(off),
+                                 "SLFDT": d(off), "MENGE": demo_q,
+                                 "WEMNG": wemng, "BANFN": "", "BNFPO": ""})
+
     conn.execute("INSERT OR REPLACE INTO ZCONFIG VALUES ('seeded_scenarios', ?)",
                  (json.dumps(seeded),))
     conn.commit()
