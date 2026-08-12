@@ -23,12 +23,16 @@ const app = {
   digestAudience: "leader",
   workFilter: "all",
   dataset: null,
+  supplier: null,
+  sdTab: "radar",
+  selectedCase: "",
 };
 
 const routeMeta = {
   inventory: ["Agent 01 · Inventory Management", "Network control tower"],
   material: ["Agent 02 · Material Management", "Material workbench"],
   rebalance: ["Agent 03 · Rebalance Agent", "Network rebalancing"],
+  supplier: ["Agent 04 · Supplier Desk", "Outbound supplier actions"],
   resolution: ["Shared workspace · Resolution Hub", "Resolution Hub"],
   digest: ["Workspace · Morning briefing", "Daily Digest"],
   dataset: ["Reference · Synthetic SAP dataset", "The data behind Compass"],
@@ -150,6 +154,8 @@ async function boot({ quiet = false } = {}) {
     app.selectedMaterial ||= chooseInitialMaterial();
     renderAll();
     startTicker();
+    // fill the Supplier Desk nav badge without blocking boot
+    request("/api/supplier-desk/state").then((st) => { app.supplier = st; renderSupplierDesk(); }).catch(() => {});
     await loadMaterial(app.selectedMaterial, true);
     if (!quiet) toast("Live SAP plan and agent recommendations loaded.", "Compass");
   } catch (error) {
@@ -221,6 +227,7 @@ function gotoRoute(route, material = "") {
   }
   if (route === "digest") loadDigest();
   if (route === "dataset") loadDataset();
+  if (route === "supplier") loadSupplierDesk();
   if (route === "rebalance") {
     if (material) {
       app.selectedExcess = material;
@@ -967,6 +974,254 @@ function renderRecommendationPanel(rec) {
     <div class="rec-actions"><button class="outline-button" data-rec-work="${rec.rec_id}">Assign to a peer</button><button class="primary-button" data-rec-primary="${rec.rec_id}">${primaryLabel} <span>→</span></button></div>`;
   $('[data-rec-work]', host).addEventListener("click", () => { gotoRoute("resolution", rec.matnr); toast("Recommendation opened in the Resolution Hub.", "Assigned"); });
   $('[data-rec-primary]', host).addEventListener("click", () => rec.rtype === "buy" ? gotoRoute("material", rec.matnr) : openActionDialog(rec.rec_id));
+}
+
+// ==========================================================================
+// Supplier Desk — outbound documents drafted by the agent, approved by you
+// ==========================================================================
+
+const sdSevRank = { P1: 0, P2: 1, P3: 2 };
+const sdTypeLabel = {
+  create_po: "Create purchase order", escalation: "Delivery escalation",
+  quality_claim: "Quality claim / debit note", scorecard: "Supplier scorecard",
+};
+const sdTypeIcon = { create_po: "▤", escalation: "⚑", quality_claim: "◈", scorecard: "★" };
+
+async function loadSupplierDesk(scan = false) {
+  try {
+    app.supplier = scan
+      ? await request("/api/supplier-desk/scan", { method: "POST" })
+      : await request("/api/supplier-desk/state");
+    if (scan) {
+      const n = app.supplier.kpis.open_cases;
+      toast(`${n} situation${n === 1 ? "" : "s"} detected across your supplier network.`, "Supplier Desk");
+    }
+  } catch (error) { toast(error.message, "Supplier Desk"); return; }
+  renderSupplierDesk();
+}
+
+function sdIsDate(value) { return typeof value === "string" && /^\d{8}$/.test(value); }
+
+function sdFieldValue(f) {
+  if (sdIsDate(f.value)) return fmtDate(f.value);
+  if (typeof f.value === "number") return nf.format(f.value);
+  return String(f.value);
+}
+
+function sdField(label, f, path, display = "") {
+  if (!f || typeof f !== "object" || !("confidence" in f)) return "";
+  if (f.confidence !== "review") {
+    return `<div class="draft-field"><small>${escapeHtml(label)}</small><strong>${escapeHtml(display || sdFieldValue(f))}</strong>${f.note ? `<em class="field-note">${escapeHtml(f.note)}</em>` : ""}</div>`;
+  }
+  const confirmed = !!f.confirmed;
+  const inputValue = sdIsDate(f.value)
+    ? `${f.value.slice(0, 4)}-${f.value.slice(4, 6)}-${f.value.slice(6, 8)}`
+    : f.value;
+  const inputType = sdIsDate(f.value) ? "date" : (typeof f.value === "number" ? "number" : "text");
+  return `<div class="draft-field review ${confirmed ? "confirmed" : ""}" data-field-path="${escapeHtml(path)}">
+    <small>${escapeHtml(label)}</small>
+    <span class="field-main"><input type="${inputType}" value="${escapeHtml(inputValue)}" ${confirmed ? "disabled" : ""}>
+    ${f.note ? `<em class="field-note">${escapeHtml(f.note)}</em>` : ""}</span>
+    ${confirmed ? `<span class="confirm-done">✓ Confirmed</span>` : `<button class="confirm-btn" type="button">Confirm</button>`}
+  </div>`;
+}
+
+function sdResolvePath(draft, path) {
+  // "lines[2].qty" -> the field object inside the case draft
+  let node = draft;
+  for (const part of path.split(".")) {
+    const m = part.match(/^([^\[]+)(?:\[(\d+)\])?$/);
+    node = node[m[1]];
+    if (m[2] !== undefined) node = node[Number(m[2])];
+  }
+  return node;
+}
+
+function sdSelectedCase() {
+  return (app.supplier?.cases || []).find((c) => c.case_id === app.selectedCase);
+}
+
+function renderSupplierDesk() {
+  const st = app.supplier;
+  if (!st || app.route !== "supplier") { if (st) $("#nav-case-count").textContent = st.kpis.open_cases || "—"; return; }
+  $("#nav-case-count").textContent = st.kpis.open_cases || "—";
+  $("#sd-open-count").textContent = st.kpis.open_cases;
+  $("#sd-open-note").textContent = `${st.kpis.p1} P1 · ${st.kpis.review_fields} field${st.kpis.review_fields === 1 ? "" : "s"} need your review`;
+  $("#sd-outbox-count").textContent = st.outbox.length;
+  $$("[data-sd-tab]").forEach((b) => b.classList.toggle("active", b.dataset.sdTab === app.sdTab));
+  $("#sd-radar").hidden = app.sdTab !== "radar";
+  $("#sd-outbox").hidden = app.sdTab !== "outbox";
+  if (app.sdTab === "outbox") { renderSdOutbox(); return; }
+  const cases = [...st.cases].sort((a, b) => sdSevRank[a.severity] - sdSevRank[b.severity]);
+  if (!cases.some((c) => c.case_id === app.selectedCase)) app.selectedCase = cases[0]?.case_id || "";
+  $("#sd-case-list").innerHTML = cases.length ? cases.map((c) => `
+    <button class="opportunity-row ${c.case_id === app.selectedCase ? "active" : ""}" data-case-id="${c.case_id}">
+      <span class="opp-icon">${sdTypeIcon[c.ctype] || "✉"}</span>
+      <span><h4>${escapeHtml(c.lifnr_name || sdTypeLabel[c.ctype])}</h4>
+      <p>${escapeHtml(c.title)}</p>
+      <span class="opp-meta">${escapeHtml(c.severity)} · ${sdTypeLabel[c.ctype]}${c.review_count ? ` · <b class="sd-review-mark">${c.review_count} need${c.review_count === 1 ? "s" : ""} your review</b>` : " · ready to dispatch"}</span></span>
+      <span class="opp-value"><strong>${c.ctype === "scorecard" ? escapeHtml(c.draft.grade?.value || "—") : fmtMoney(c.draft.total_value ?? c.evidence.total_value ?? c.draft.claim_amount?.value ?? 0)}</strong><small>${c.ctype === "scorecard" ? "proposed grade" : "at stake"}</small></span>
+    </button>`).join("") : `<div class="empty-state">Nothing detected — run a scan to sweep the supplier network.</div>`;
+  $$("[data-case-id]", $("#sd-case-list")).forEach((b) => b.addEventListener("click", () => { app.selectedCase = b.dataset.caseId; renderSupplierDesk(); }));
+  renderSdCasePanel(sdSelectedCase());
+}
+
+function sdEvidenceBlock(c) {
+  const ev = c.evidence;
+  if (c.ctype === "create_po") {
+    const rows = ev.situations.map((s) => `<tr><td>${escapeHtml(s.mat_name)}</td><td class="num">${nf.format(s.min_bal)}</td><td class="num">${nf.format(s.target)}</td><td>${fmtDate(s.need_by)}</td></tr>`).join("");
+    const vh = ev.vendor_history;
+    return `<div class="impact-grid"><div class="impact-stat"><small>Order value</small><strong>${fmtMoney(c.draft.total_value)}</strong></div><div class="impact-stat"><small>Lines</small><strong>${c.draft.lines.length}</strong></div><div class="impact-stat"><small>Vendor on-time</small><strong>${vh ? `${Math.round(vh.otd * 100)}%` : "No history"}</strong></div><div class="impact-stat"><small>Actual lead time</small><strong>${vh ? `${vh.median_days} days` : "—"}</strong></div></div>
+      <div class="table-wrap"><table class="data-table"><thead><tr><th>Material</th><th class="num">Bottoms out</th><th class="num">Target</th><th>Need by</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  }
+  if (c.ctype === "escalation") {
+    const rows = ev.past_due.map((l) => `<tr><td>${escapeHtml(l.ebeln)}/${escapeHtml(l.ebelp)}</td><td>${escapeHtml(l.mat_name)}</td><td class="num">${nf.format(l.open_qty)}</td><td class="num">${l.days_late}d late</td><td class="num">${fmtMoney(l.value_inr)}</td></tr>`).join("");
+    const drift = ev.drift.length ? `<div class="why-box"><strong>⚠ LEAD-TIME DRIFT</strong><p>${ev.drift.map((d) => `${escapeHtml(d.mat_name)}: master data says ${d.plifz} days, deliveries take ~${d.actual}`).join(" · ")}</p></div>` : "";
+    return `<div class="impact-grid"><div class="impact-stat"><small>Past-due lines</small><strong>${ev.past_due.length}</strong></div><div class="impact-stat"><small>Open value</small><strong>${fmtMoney(ev.total_value)}</strong></div><div class="impact-stat"><small>Worst delay</small><strong>${Math.max(...ev.past_due.map((l) => l.days_late))} days</strong></div></div>
+      <div class="table-wrap"><table class="data-table"><thead><tr><th>PO line</th><th>Material</th><th class="num">Open qty</th><th class="num">Delay</th><th class="num">Value</th></tr></thead><tbody>${rows}</tbody></table></div>${drift}`;
+  }
+  if (c.ctype === "quality_claim") {
+    const refs = ev.gr_refs.map((g) => `${escapeHtml(g.BELNR)} · ${fmtDate(g.BUDAT)} · ${nf.format(g.MENGE)} received`).join("<br>");
+    const rets = ev.returns.map((g) => `${escapeHtml(g.BELNR)} · ${fmtDate(g.BUDAT)} · ${nf.format(g.MENGE)} returned`).join("<br>") || "None yet — material still blocked on site";
+    return `<div class="impact-grid"><div class="impact-stat"><small>Blocked on site</small><strong>${nf.format(ev.blocked_qty)}</strong></div><div class="impact-stat"><small>Unit price</small><strong>${fmtMoney(ev.unit_price)}</strong></div><div class="impact-stat"><small>Returned (122)</small><strong>${nf.format(ev.returns.reduce((s, r) => s + r.MENGE, 0))}</strong></div></div>
+      <div class="two-col-note"><div><small>GOODS-RECEIPT REFERENCES</small><p>${refs}</p></div><div><small>RETURN MOVEMENTS</small><p>${rets}</p></div></div>`;
+  }
+  return `<div class="impact-grid"><div class="impact-stat"><small>On-time delivery</small><strong>${Math.round(c.evidence.otd * 100)}%</strong></div><div class="impact-stat"><small>Quality</small><strong>${nf.format(c.evidence.ppm)} PPM</strong></div><div class="impact-stat"><small>Receipts</small><strong>${c.evidence.receipts}</strong></div><div class="impact-stat"><small>Spend</small><strong>${fmtMoney(c.evidence.spend)}</strong></div></div>`;
+}
+
+function sdDraftBlock(c) {
+  const d = c.draft;
+  if (c.ctype === "create_po") {
+    const lines = d.lines.map((l, i) => `<div class="sd-line"><div class="sd-line-head"><strong>${escapeHtml(l.mat_name)}</strong><span>${escapeHtml(l.matnr)} · ${fmtMoney(l.unit_price)}/unit · arrives ${fmtDate(l.eindt)}</span></div>${sdField("Quantity", l.qty, `lines[${i}].qty`)}</div>`).join("");
+    return sdField("Vendor", d.vendor, "vendor", c.lifnr_name ? `${c.lifnr_name} · ${d.vendor.value}` : "") + sdField("Payment terms", d.payment_terms, "payment_terms") + lines;
+  }
+  if (c.ctype === "escalation") {
+    const dates = d.requested_dates.map((r, i) => `<div class="sd-line"><div class="sd-line-head"><strong>${escapeHtml(r.ebeln)}/${escapeHtml(r.ebelp)}</strong><span>${escapeHtml(r.matnr)}</span></div>${sdField("Recovery date", r.new_date, `requested_dates[${i}].new_date`)}</div>`).join("");
+    return sdField("To", d.to, "to") + sdField("Subject", d.subject, "subject") + sdField("Message", d.message, "message") + dates;
+  }
+  if (c.ctype === "quality_claim") {
+    return sdField("Reason", d.reason, "reason") + sdField("Claim quantity", d.claim_qty, "claim_qty") + sdField("Claim amount (₹)", d.claim_amount, "claim_amount") + sdField("8D response due", d.eight_d_due, "eight_d_due");
+  }
+  return sdField("Grade", d.grade, "grade") + sdField("Responsiveness", d.responsiveness, "responsiveness") + sdField("Collaboration", d.collaboration, "collaboration") + sdField("Summary", d.summary, "summary");
+}
+
+function renderSdCasePanel(c) {
+  const host = $("#sd-case-panel");
+  if (!c) { host.innerHTML = `<div class="empty-state">Select a situation to review the agent's draft.</div>`; return; }
+  const reviewLeft = c.review_count;
+  const approveLabel = c.ctype === "create_po" ? "Approve & create PO" : "Approve & dispatch";
+  host.innerHTML = `
+    <div class="rec-panel-head"><div><span class="ai-badge">✦ ${sdTypeLabel[c.ctype]}</span><h3>${escapeHtml(c.lifnr_name || c.title)}</h3><p>${escapeHtml(c.title)}</p></div><div class="confidence"><strong>${escapeHtml(c.severity)}</strong>${reviewLeft ? `${reviewLeft} field${reviewLeft === 1 ? "" : "s"} to review` : "Ready to dispatch"}</div></div>
+    ${sdEvidenceBlock(c)}
+    <div class="sd-draft-head"><strong>✦ THE AGENT'S DRAFT</strong><p>High-confidence fields are pre-filled. Amber fields need your confirmation — edit or confirm each one to unlock dispatch.</p></div>
+    <div class="sd-draft">${sdDraftBlock(c)}</div>
+    <div class="rec-actions">
+      <button class="outline-button" id="sd-reject">Reject with reason</button>
+      <button class="primary-button" id="sd-approve" ${reviewLeft ? "disabled" : ""}>${approveLabel} <span>→</span></button>
+    </div>
+    <p class="sd-governance">Approval is logged under your name. ${c.ctype === "create_po" ? "The PO keeps a before-image and can be undone from the outbox." : "Sent documents stay on the record — dispatch is final."}</p>`;
+
+  $$("[data-field-path]", host).forEach((row) => {
+    const btn = $(".confirm-btn", row);
+    if (!btn) return;
+    btn.addEventListener("click", () => {
+      const f = sdResolvePath(c.draft, row.dataset.fieldPath);
+      const input = $("input", row);
+      let value = input.value;
+      if (input.type === "date") value = value.replaceAll("-", "");
+      else if (input.type === "number") value = Number(value) || f.value;
+      f.value = value;
+      f.confirmed = true;
+      c.review_count = c.draft ? sdCountReview(c.draft) : 0;
+      renderSdCasePanel(c);
+    });
+  });
+  on("#sd-reject", "click", () => openSdRejectDialog(c));
+  on("#sd-approve", "click", async () => {
+    const button = $("#sd-approve");
+    button.disabled = true;
+    button.textContent = "Dispatching…";
+    try {
+      const res = await request(`/api/supplier-desk/cases/${c.case_id}/approve`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ actor: "Aarav Patel", draft: c.draft }),
+      });
+      app.supplier = res;
+      toast(c.ctype === "create_po"
+        ? `${res.result.docs.join(", ")} created and verified against a fresh plan run.`
+        : "Document dispatched to the supplier — it's in your outbox.", "Approved");
+      renderSupplierDesk();
+    } catch (error) {
+      toast(error.message, "Not dispatched");
+      renderSdCasePanel(c);
+    }
+  });
+}
+
+function sdCountReview(node) {
+  if (Array.isArray(node)) return node.reduce((s, v) => s + sdCountReview(v), 0);
+  if (node && typeof node === "object") {
+    const self = node.confidence === "review" && !node.confirmed ? 1 : 0;
+    return self + Object.values(node).reduce((s, v) => s + sdCountReview(v), 0);
+  }
+  return 0;
+}
+
+function openSdRejectDialog(c) {
+  $("#dialog-content").innerHTML = `<div class="dialog-body">
+    <span class="ai-badge">✕ Reject case</span>
+    <h2>Why isn't this the right call?</h2>
+    <p>${escapeHtml(c.title)} — the reason goes on the audit trail and helps the agent learn what not to raise.</p>
+    <label class="field-label">Reason<input id="sd-reject-reason" placeholder="e.g. handled by phone, supplier already confirmed recovery"></label>
+    <div class="dialog-actions"><button class="outline-button" id="dialog-cancel">Cancel</button><button class="primary-button" id="dialog-confirm">Reject case</button></div>
+  </div>`;
+  const dialog = $("#action-dialog");
+  dialog.showModal();
+  $("#dialog-cancel").addEventListener("click", () => dialog.close());
+  $("#dialog-confirm").addEventListener("click", async () => {
+    const reason = $("#sd-reject-reason").value.trim();
+    if (!reason) { toast("A reason is required to reject.", "Supplier Desk"); return; }
+    try {
+      app.supplier = await request(`/api/supplier-desk/cases/${c.case_id}/reject`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ actor: "Aarav Patel", reason }),
+      });
+      dialog.close();
+      toast("Case rejected — kept on the audit trail.", "Supplier Desk");
+      renderSupplierDesk();
+    } catch (error) { toast(error.message, "Supplier Desk"); }
+  });
+}
+
+function renderSdOutbox() {
+  const host = $("#sd-outbox");
+  const items = app.supplier?.outbox || [];
+  host.innerHTML = items.length ? items.map((c) => `
+    <article class="section-card sd-sent">
+      <div class="sd-sent-head">
+        <div><span class="ai-badge">${sdTypeIcon[c.ctype] || "✉"} ${sdTypeLabel[c.ctype]}</span><h3>${escapeHtml(c.lifnr_name || c.title)}</h3><p>${escapeHtml(c.title)}</p></div>
+        <div class="sd-sent-meta"><strong>${escapeHtml(c.doc || "—")}</strong><small>${c.status === "undone" ? "Undone" : `Approved by ${escapeHtml(c.actor)}`} · ${escapeHtml((c.updated_at || "").slice(0, 16).replace("T", " "))}</small>${c.verify_note ? `<em>${escapeHtml(c.verify_note)}</em>` : ""}</div>
+      </div>
+      <div class="rec-actions">
+        ${c.draft.rendered ? `<button class="outline-button" data-sd-view="${c.case_id}">View document</button>` : ""}
+        ${c.ctype === "create_po" && c.status === "approved" ? `<button class="outline-button" data-sd-undo="${c.case_id}">Undo PO creation</button>` : ""}
+      </div>
+    </article>`).join("") : `<div class="empty-state">Nothing dispatched yet — approve a case and it lands here with its full paper trail.</div>`;
+  $$("[data-sd-view]", host).forEach((b) => b.addEventListener("click", () => {
+    const c = items.find((x) => x.case_id === b.dataset.sdView);
+    $("#dialog-content").innerHTML = `<div class="dialog-body"><span class="ai-badge">${sdTypeLabel[c.ctype]}</span><h2>${escapeHtml(c.doc)}</h2><pre class="sd-doc">${escapeHtml(c.draft.rendered)}</pre></div>`;
+    $("#action-dialog").showModal();
+  }));
+  $$("[data-sd-undo]", host).forEach((b) => b.addEventListener("click", async () => {
+    try {
+      app.supplier = await request(`/api/supplier-desk/cases/${b.dataset.sdUndo}/undo`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ actor: "Aarav Patel" }),
+      });
+      toast("PO creation reversed from its before-image — the plan is re-verified.", "Undone");
+      renderSupplierDesk();
+    } catch (error) { toast(error.message, "Supplier Desk"); }
+  }));
 }
 
 function workMatches(item) {
@@ -1717,6 +1972,8 @@ function bindEvents() {
   on("#copilot-close", "click", () => toggleCopilot(false));
   on("#copilot-form", "submit", (event) => { event.preventDefault(); sendCopilot(); });
   on("#autopilot-btn", "click", openAutopilotDialog);
+  on("#sd-scan", "click", () => loadSupplierDesk(true));
+  $$('[data-sd-tab]').forEach((button) => button.addEventListener("click", () => { app.sdTab = button.dataset.sdTab; renderSupplierDesk(); }));
   let resizeTimer;
   window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => {
     drawInventoryChart(selectedInventoryRow());

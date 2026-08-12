@@ -8,7 +8,7 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23e85a30'/%3E%3Ctext x='16' y='22' font-family='Arial' font-size='17' font-weight='800' fill='white' text-anchor='middle'%3EC%3C/text%3E%3C/svg%3E">
   <link rel="preconnect" href="https://api.fontshare.com">
   <link href="https://api.fontshare.com/v2/css?f[]=satoshi@400,500,600,700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/styles.css?v=15">
+  <link rel="stylesheet" href="/static/styles.css?v=16">
 </head>
 <body>
   <div class="app-shell">
@@ -24,6 +24,7 @@
         <button class="nav-item active" data-route="inventory"><span class="nav-icon">⌁</span><span>Inventory Management</span><small id="nav-risk-count">—</small></button>
         <button class="nav-item" data-route="material"><span class="nav-icon">▦</span><span>Material Management</span></button>
         <button class="nav-item" data-route="rebalance"><span class="nav-icon">⇄</span><span>Rebalance Agent</span><small id="nav-move-count">—</small></button>
+        <button class="nav-item" data-route="supplier"><span class="nav-icon">✉</span><span>Supplier Desk</span><small id="nav-case-count">—</small></button>
         <p class="nav-label workspace-label">Workspace</p>
         <button class="nav-item" data-route="resolution"><span class="nav-icon">✓</span><span>Resolution Hub</span><small id="nav-work-count">—</small></button>
         <button class="nav-item" data-route="digest"><span class="nav-icon">☉</span><span>Daily Digest</span></button>
@@ -172,6 +173,28 @@
           </div>
         </section>
 
+        <section class="page" id="page-supplier" data-page="supplier">
+          <div class="rebalance-hero">
+            <div><span class="ai-badge inverse">✦ Supplier Desk AI</span><h2>Compass drafts what you'd send. You decide what leaves the building.</h2><p>Purchase orders, delivery escalations, quality claims and scorecards — drafted from live SAP data, dispatched only on your approval.</p></div>
+            <div class="hero-stat"><small>Awaiting your call</small><strong id="sd-open-count">—</strong><span id="sd-open-note">open cases</span></div>
+          </div>
+          <div class="resolution-toolbar">
+            <div class="filter-group" id="sd-tabs">
+              <button class="filter-button active" data-sd-tab="radar">Radar</button>
+              <button class="filter-button" data-sd-tab="outbox">Outbox <b id="sd-outbox-count">0</b></button>
+            </div>
+            <div><button class="primary-button" id="sd-scan">✦ Scan supplier network</button></div>
+          </div>
+          <div class="rebalance-grid" id="sd-radar">
+            <section class="alert-list-card">
+              <div class="list-head"><div><h3>Detected situations</h3><p>Grouped by supplier — select one to review the draft.</p></div></div>
+              <div id="sd-case-list"></div>
+            </section>
+            <section class="recommendation-panel" id="sd-case-panel"></section>
+          </div>
+          <div class="sd-outbox" id="sd-outbox" hidden></div>
+        </section>
+
         <section class="page" id="page-resolution" data-page="resolution">
           <div class="resolution-hero">
             <div><span class="ai-badge">✦ AI-assisted collaboration</span><h2>Turn every signal into an owned resolution.</h2><p>One shared workspace for agent-raised actions, peer assignments, and governed execution.</p></div>
@@ -228,6 +251,6 @@
   </aside>
 
   <div class="toast-region" id="toast-region" aria-live="polite"></div>
-  <script src="/static/app.js?v=15"></script>
+  <script src="/static/app.js?v=16"></script>
 </body>
 </html>

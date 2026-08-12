@@ -685,3 +685,41 @@ tr.asn-covered td { background: #fbfdf9; }
   .impact-grid { grid-template-columns: 1fr; }
   .impact-stat { border-right: 0; border-bottom: 1px solid var(--line); }
 }
+
+/* ---- Supplier Desk ---- */
+.sd-review-mark { color: var(--amber); font-weight: 700; font-style: normal; }
+.sd-draft-head { margin: 18px 0 10px; }
+.sd-draft-head strong { font-size: 10.5px; letter-spacing: .08em; color: var(--ink-3); }
+.sd-draft-head p { margin: 4px 0 0; color: var(--ink-2); font-size: 12.5px; }
+.draft-field { display: flex; align-items: center; gap: 12px; padding: 9px 12px; border-radius: var(--radius-sm); border: 1px solid var(--line); margin-bottom: 8px; background: var(--surface); }
+.draft-field small { flex: 0 0 128px; color: var(--ink-3); text-transform: uppercase; font-size: 10px; font-weight: 700; letter-spacing: .05em; }
+.draft-field strong { flex: 1; font-weight: 600; min-width: 0; }
+.draft-field .field-main { flex: 1; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.draft-field input { border: none; font: inherit; font-weight: 600; background: transparent; outline: none; width: 100%; padding: 0; }
+.draft-field .field-note { color: var(--ink-2); font-size: 11.5px; font-style: normal; }
+.draft-field.review { background: var(--amber-soft); border-color: #ecd3a8; }
+.draft-field.review .field-note { color: var(--amber); }
+.draft-field .confirm-btn { border: 1px solid #dfb877; background: var(--surface); color: var(--amber); border-radius: 8px; padding: 5px 12px; font-size: 11.5px; font-weight: 700; white-space: nowrap; }
+.draft-field .confirm-btn:hover { background: var(--amber); border-color: var(--amber); color: #fff; }
+.draft-field.confirmed { background: var(--green-soft); border-color: #c3e2d1; }
+.draft-field .confirm-done { color: var(--green); font-size: 11.5px; font-weight: 700; white-space: nowrap; }
+.sd-line { border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 10px 12px 4px; margin-bottom: 10px; background: var(--subtle); }
+.sd-line .draft-field { margin-bottom: 6px; }
+.sd-line-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; }
+.sd-line-head span { color: var(--ink-2); font-size: 12px; }
+.sd-governance { margin: 10px 0 0; color: var(--ink-3); font-size: 11.5px; }
+.two-col-note { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 12px; }
+.two-col-note small { color: var(--ink-3); font-size: 10px; font-weight: 700; letter-spacing: .05em; }
+.two-col-note p { margin: 5px 0 0; font-size: 12.5px; color: var(--ink-2); }
+.sd-outbox { display: grid; gap: 12px; }
+.sd-sent { padding: 18px 20px; }
+.sd-sent-head { display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.sd-sent-head h3 { margin: 8px 0 2px; }
+.sd-sent-head p { margin: 0; color: var(--ink-2); font-size: 12.5px; }
+.sd-sent-meta { text-align: right; }
+.sd-sent-meta strong { display: block; }
+.sd-sent-meta small { color: var(--ink-3); }
+.sd-sent-meta em { display: block; color: var(--ink-2); font-size: 11.5px; font-style: normal; max-width: 320px; }
+.sd-doc { white-space: pre-wrap; font-family: ui-monospace, "Cascadia Mono", monospace; font-size: 12.5px; background: var(--subtle); padding: 14px 16px; border-radius: var(--radius-sm); border: 1px solid var(--line); max-height: 420px; overflow: auto; }
+@media (max-width: 760px) { .two-col-note { grid-template-columns: 1fr; } .draft-field small { flex-basis: 90px; } }
+#sd-radar[hidden], #sd-outbox[hidden] { display: none !important; }
