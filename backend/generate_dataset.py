@@ -836,6 +836,13 @@ def main(db_path: str | None = None, today: date | None = None) -> None:
     for _ in agent_mod.scan(conn, today=today):
         pass
     conn.commit()
+
+    # ---------------- initial supplier-desk scan -> ZSDCASE ----------------
+    # PO drafts, delivery escalations, quality claims and vendor scorecards
+    # detected up front so the Supplier Desk radar is populated on first load
+    from . import supplier_desk
+    supplier_desk.scan(conn, today=today)
+    conn.commit()
     conn.close()
 
 
