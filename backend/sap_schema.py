@@ -274,6 +274,17 @@ TABLES: dict[str, str] = {
         REJECT_REASON TEXT, ACTOR TEXT,
         CREATED_AT TEXT, UPDATED_AT TEXT
     )""",
+    "ZSDCASE": """CREATE TABLE ZSDCASE (
+        CASE_ID TEXT PRIMARY KEY,
+        CTYPE TEXT,                   -- create_po|escalation|quality_claim|scorecard
+        LIFNR TEXT, MATERIALS TEXT,   -- JSON list of matnrs
+        TITLE TEXT, SEVERITY TEXT,    -- P1|P2|P3
+        EVIDENCE TEXT,                -- JSON, rendered client-side
+        DRAFT TEXT,                   -- JSON; fields {value, confidence, note, confirmed}
+        STATUS TEXT,                  -- detected|approved|rejected|undone
+        DOC TEXT, BEFORE_IMAGE TEXT, VERIFIED TEXT, VERIFY_NOTE TEXT,
+        REJECT_REASON TEXT, ACTOR TEXT, CREATED_AT TEXT, UPDATED_AT TEXT
+    )""",
     "ZLOG": """CREATE TABLE ZLOG (
         LOG_ID INTEGER PRIMARY KEY AUTOINCREMENT,
         TS TEXT, ACTOR TEXT, EVENT TEXT, ACTION_ID TEXT, CAUSE_ID TEXT, DETAIL TEXT

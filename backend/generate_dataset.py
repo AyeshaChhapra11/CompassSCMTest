@@ -658,6 +658,21 @@ def main(db_path: str | None = None, today: date | None = None) -> None:
                                      "BUDAT": d(budat_off), "MENGE": qty,
                                      "DMBTR": round(qty * price, 2), "SHKZG": "S",
                                      "MATNR": matnr, "WERKS": PLANT})
+            if scen == "quality_hold" and j >= 3:
+                # a slice of the two most recent receipts failed incoming
+                # inspection and went back to the vendor (mvmt 122). BEWTP 'Q'
+                # keeps these rows out of lead-time/OTD stats (BEWTP='E').
+                ret_qty = round(qty * 0.3)
+                db.insert(conn, "EKBE", {"EBELN": ebeln, "EBELP": "00010",
+                                         "ZEKKN": "00", "VGABE": "1",
+                                         "GJAHR": str(today.year),
+                                         "BELNR": f"49000{ebeln[-4:]}",
+                                         "BUZEI": "0001", "BEWTP": "Q",
+                                         "BWART": "122", "BUDAT": d(budat_off + 2),
+                                         "MENGE": ret_qty,
+                                         "DMBTR": round(ret_qty * price, 2),
+                                         "SHKZG": "H", "MATNR": matnr,
+                                         "WERKS": PLANT})
 
     conn.execute("INSERT OR REPLACE INTO ZCONFIG VALUES ('seeded_scenarios', ?)",
                  (json.dumps(seeded),))
