@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import agent, db, generate_dataset, mrp_engine, supply_planner
+from . import agent, db, generate_dataset, mrp_engine, supplier_desk, supply_planner
 from .sap_schema import DELKZ_TEXT, TABLES
 
 app = FastAPI(title="Compass Automotive Material Risk Agent")
@@ -1166,6 +1166,77 @@ def po_create(matnr: str, body: PoCreateBody):
         result = supply_planner.create_po_from_draft(conn, matnr, body.actor,
                                                      body.qty, body.eindt)
         return {"result": result, **supply_planner.state(conn)}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- supplier desk
+
+class SdApproveBody(BaseModel):
+    actor: str = "Buyer"
+    draft: dict | None = None
+
+
+class SdRejectBody(BaseModel):
+    actor: str = "Buyer"
+    reason: str
+
+
+class SdActorBody(BaseModel):
+    actor: str = "Buyer"
+
+
+@app.get("/api/supplier-desk/state")
+def sd_state():
+    conn = conn_()
+    try:
+        return supplier_desk.state(conn)
+    finally:
+        conn.close()
+
+
+@app.post("/api/supplier-desk/scan")
+def sd_scan():
+    conn = conn_()
+    try:
+        counts = supplier_desk.scan(conn)
+        return {"counts": counts, **supplier_desk.state(conn)}
+    finally:
+        conn.close()
+
+
+@app.post("/api/supplier-desk/cases/{case_id}/approve")
+def sd_approve(case_id: str, body: SdApproveBody):
+    conn = conn_()
+    try:
+        result = supplier_desk.approve(conn, case_id, body.actor, body.draft)
+        return {"result": result, **supplier_desk.state(conn)}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    finally:
+        conn.close()
+
+
+@app.post("/api/supplier-desk/cases/{case_id}/reject")
+def sd_reject(case_id: str, body: SdRejectBody):
+    conn = conn_()
+    try:
+        supplier_desk.reject(conn, case_id, body.actor, body.reason)
+        return supplier_desk.state(conn)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    finally:
+        conn.close()
+
+
+@app.post("/api/supplier-desk/cases/{case_id}/undo")
+def sd_undo(case_id: str, body: SdActorBody):
+    conn = conn_()
+    try:
+        supplier_desk.undo(conn, case_id, body.actor)
+        return supplier_desk.state(conn)
     except ValueError as e:
         raise HTTPException(400, str(e))
     finally:
