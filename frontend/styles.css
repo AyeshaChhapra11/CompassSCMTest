@@ -722,7 +722,7 @@ tr.asn-covered td { background: #fbfdf9; }
 .sd-sent-meta em { display: block; color: var(--ink-2); font-size: 11.5px; font-style: normal; max-width: 320px; }
 .sd-doc { white-space: pre-wrap; font-family: ui-monospace, "Cascadia Mono", monospace; font-size: 12.5px; background: var(--subtle); padding: 14px 16px; border-radius: var(--radius-sm); border: 1px solid var(--line); max-height: 420px; overflow: auto; }
 @media (max-width: 760px) { .two-col-note { grid-template-columns: 1fr; } .draft-field small { flex-basis: 90px; } }
-#sd-radar[hidden], #sd-outbox[hidden] { display: none !important; }
+#sd-radar[hidden], #sd-outbox[hidden], #sd-studio[hidden] { display: none !important; }
 
 /* ---- PO Studio (one-pager-studio wizard) ---- */
 .sd-studio { display: grid; gap: 16px; }
@@ -808,3 +808,10 @@ tr.asn-covered td { background: #fbfdf9; }
 .po-note { border: 1px dashed var(--line-strong); border-radius: 8px; padding: 10px 13px; margin-bottom: 12px; background: var(--amber-soft); }
 .po-note p { margin: 0; font-size: 11.5px; }
 .po-foot { border-top: 1px solid var(--line); padding-top: 11px; color: var(--ink-3); font-size: 10.5px; line-height: 1.5; }
+.po-dialog-bar { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.po-subject { margin-bottom: 10px; }
+.po-subject small, .po-grade-copy small { display: block; color: var(--ink-3); font-size: 9.5px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; margin-bottom: 3px; }
+.po-message { color: var(--ink); margin: 0 0 14px; font-size: 12.5px; }
+.po-grade-row { display: flex; align-items: center; gap: 16px; padding: 6px 0 14px; }
+.po-grade { width: 64px; height: 64px; border-radius: 50%; border: 3px solid var(--green); color: var(--green); display: grid; place-items: center; font-size: 30px; font-weight: 800; flex-shrink: 0; }
+.po-grade-copy p { margin: 2px 0 0; color: var(--ink-2); font-size: 11.5px; }
