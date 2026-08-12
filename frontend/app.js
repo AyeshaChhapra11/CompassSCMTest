@@ -17,7 +17,12 @@ const app = {
   rebalanceTab: "moves",
   selectedRec: "",
   selectedExcess: "",
+  selectedDead: "",
+  abcFilter: "",
+  digest: null,
+  digestAudience: "leader",
   workFilter: "all",
+  dataset: null,
 };
 
 const routeMeta = {
@@ -25,6 +30,8 @@ const routeMeta = {
   material: ["Agent 02 · Material Management", "Material workbench"],
   rebalance: ["Agent 03 · Rebalance Agent", "Network rebalancing"],
   resolution: ["Shared workspace · Resolution Hub", "Resolution Hub"],
+  digest: ["Workspace · Morning briefing", "Daily Digest"],
+  dataset: ["Reference · Synthetic SAP dataset", "The data behind Compass"],
 };
 
 const statusLabel = {
@@ -40,7 +47,7 @@ const statusLabel = {
 
 const plantName = { "1000": "Chakan vehicle plant", "1100": "Nashik plant depot" };
 const elementLabel = {
-  WB: "Stock on hand", SH: "Safety stock", VC: "Customer order",
+  WB: "Stock on hand", SH: "Safety stock", VC: "Build program",
   SB: "Production requirement", BA: "Purchase requisition", BE: "Purchase order",
   PA: "Planned order", FE: "Production order", U1: "Stock transfer",
 };
@@ -87,7 +94,50 @@ async function request(url, options = {}) {
   return response.json();
 }
 
+function showSkeletons() {
+  const tile = `<div class="skeleton-tile"><i></i><i class="wide"></i><i></i></div>`;
+  $("#network-metrics").innerHTML = tile.repeat(4);
+  $("#risk-summary").innerHTML = `<div class="risk-stat">${`<span class="skeleton-line"></span>`.repeat(3)}</div>`.repeat(6);
+  $("#network-body").innerHTML = `<tr><td colspan="14">${`<div class="skeleton-row"></div>`.repeat(6)}</td></tr>`;
+  $("#resolution-stats").innerHTML = tile.repeat(4);
+}
+
+// rotating topbar presence line: what the agent is doing between interactions
+const TICKER_IDLE = [
+  (d) => `Watching ${d?.inventory?.total ?? "…"} materials across the network`,
+  (d) => `${d?.kpis?.p1_risks ?? 0} production risks under active watch`,
+  (d) => `Reconciling receipts against ${d?.inventory?.today?.open_po_lines ?? "…"} open PO lines`,
+  (d) => `${d?.kpis?.pending ?? 0} governed actions waiting on approvers`,
+  () => "Re-checking supplier lead times against receipt history",
+];
+let tickerTimer, tickerIdx = 0;
+function startTicker() {
+  clearInterval(tickerTimer);
+  const el = $("#agent-ticker-text");
+  if (!el) return;
+  const rotate = () => {
+    el.classList.remove("tick-in");
+    void el.offsetWidth;   // restart the fade animation
+    el.textContent = TICKER_IDLE[tickerIdx++ % TICKER_IDLE.length](app.data);
+    el.classList.add("tick-in");
+  };
+  rotate();
+  tickerTimer = setInterval(rotate, 5200);
+}
+
+function tickerFlash(message) {
+  const el = $("#agent-ticker-text");
+  if (!el) return;
+  clearInterval(tickerTimer);
+  el.classList.remove("tick-in");
+  void el.offsetWidth;
+  el.textContent = message;
+  el.classList.add("tick-in");
+  setTimeout(startTicker, 4200);
+}
+
 async function boot({ quiet = false } = {}) {
+  if (!app.data) showSkeletons();
   try {
     const [data, network, workflow] = await Promise.all([
       request("/api/bootstrap"),
@@ -99,6 +149,7 @@ async function boot({ quiet = false } = {}) {
     app.workflow = workflow.items?.length ? workflow.items : fallbackWorkflow(data);
     app.selectedMaterial ||= chooseInitialMaterial();
     renderAll();
+    startTicker();
     await loadMaterial(app.selectedMaterial, true);
     if (!quiet) toast("Live SAP plan and agent recommendations loaded.", "Compass");
   } catch (error) {
@@ -138,6 +189,7 @@ function renderAll() {
   renderMaterialOptions();
   renderRebalance();
   renderWorkflow();
+  renderAutopilotState();
 }
 
 function renderChrome() {
@@ -167,13 +219,19 @@ function gotoRoute(route, material = "") {
       requestAnimationFrame(() => drawInventoryChart(selectedInventoryRow()));
     }
   }
+  if (route === "digest") loadDigest();
+  if (route === "dataset") loadDataset();
   if (route === "rebalance") {
     if (material) {
       app.selectedExcess = material;
-      const candidate = (app.data.supply?.recs || []).find((r) => r.matnr === material && r.status === "open");
+      const candidate = (app.data.supply?.recs || []).find((r) => r.matnr === material && r.status === "open" && r.rtype !== "buy");
+      const deadItem = (app.data?.control?.slow_dead?.items || []).find((x) => x.matnr === material);
       if (candidate) {
         app.rebalanceTab = candidate.rtype === "reduce" ? "liquidate" : "moves";
         app.selectedRec = candidate.rec_id;
+      } else if (deadItem) {
+        app.rebalanceTab = deadItem.cls === "dead" ? "liquidate" : "dead";
+        if (deadItem.cls === "dead") app.selectedRec = material; else app.selectedDead = material;
       }
     }
     renderRebalance();
@@ -190,21 +248,47 @@ function renderInventory() {
   const avgCover = withCover.reduce((sum, r) => sum + r.cover_days, 0) / Math.max(1, withCover.length);
   const locations = 2 + (app.network.vendors?.length || 0) + (app.network.customers?.length || 0);
   $("#network-metrics").innerHTML = [
-    metric("▥", "Current inventory", nf.format(control.network_units ?? rows.reduce((s, r) => s + (r.stock || 0), 0)), `${fmtMoney(totalValue)} at standard price`),
-    metric("◷", "Days of supply", avgCover.toFixed(1), `${inv.summary.healthy} of ${inv.total} materials healthy`),
-    metric("⌂", "Locations", nf.format(locations), `2 plants · ${app.network.vendors?.length || 0} suppliers · ${app.network.customers?.length || 0} customers`),
-    metric("▦", "Materials", nf.format(inv.total), `${inv.total - inv.summary.healthy} need attention`),
+    metric("▥", "Units in network", nf.format(control.network_units ?? rows.reduce((s, r) => s + (r.stock || 0), 0)), `${fmtMoney(totalValue)} at standard price`),
+    metric("◷", "Network cover", `${avgCover.toFixed(1)} days`, `${inv.summary.healthy} of ${inv.total} materials healthy`),
+    metric("⌂", "Connected nodes", nf.format(locations), `2 plants · ${app.network.vendors?.length || 0} vendors · ${app.network.customers?.length || 0} region yards`),
+    metric("▦", "Materials tracked", nf.format(inv.total), `${inv.total - inv.summary.healthy} flagged by the agent`),
   ].join("");
 
   $("#risk-summary").innerHTML = [
-    ["Avoidable sales order shortages", nf.format(control.shortage_units ?? 0), `${control.shortage_orders || 0} customer order lines exposed`, "danger"],
-    ["Value of avoidable shortages", fmtMoney(control.shortage_value ?? k.revenue_at_risk), `${k.p1_risks || 0} P1 production risks need action`, "danger"],
-    ["Number of excess material", nf.format(control.excess_materials ?? 0), "Positions above their plan target", ""],
-    ["Value of excess", fmtMoney(control.excess_value ?? k.avoidable_commitment), "Safe to release against the 60-day plan", ""],
-    ["Number of POs to cancel", nf.format(control.pos_to_cancel ?? 0), "Open purchase orders no demand needs", ""],
-    ["Value of POs to cancel", fmtMoney(control.pos_cancel_value ?? 0), "Committed spend that can be recalled", ""],
+    ["Recoverable shortage units", nf.format(control.shortage_units ?? 0), `${control.shortage_orders || 0} committed build lines still savable`, "danger"],
+    ["Revenue the agent can protect", fmtMoney(control.shortage_value ?? k.revenue_at_risk), `${k.p1_risks || 0} P1 production risks in play`, "danger"],
+    ["Overstock positions", nf.format(control.excess_materials ?? 0), "Materials sitting above their plan target", ""],
+    ["Cash parked in overstock", fmtMoney(control.excess_value ?? k.avoidable_commitment), "Releasable without breaching any target", ""],
+    ["Cancellable purchase orders", nf.format(control.pos_to_cancel ?? 0), "Open POs no demand actually needs", ""],
+    ["Spend the agent can recall", fmtMoney(control.pos_cancel_value ?? 0), "Committed money that can come back", ""],
   ].map(([label, value, note, tone]) => `<div class="risk-stat ${tone}"><small>${escapeHtml(label)} <b class="info-dot" title="${escapeHtml(note)}">i</b></small><strong>${escapeHtml(value)}</strong><span>${escapeHtml(note)}</span></div>`).join("");
+  animateCounters("#network-metrics strong, #risk-summary strong");
   renderNetworkTable();
+}
+
+// count-up on first paint: numbers sweep from zero to their value so a fresh
+// board reads as the agent "arriving" at its figures
+let countersAnimated = false;
+function animateCounters(selector) {
+  if (countersAnimated || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  $$(selector).forEach((el) => {
+    const final = el.textContent;
+    const match = final.match(/[\d][\d,.]*/);
+    if (!match) return;
+    const target = Number(match[0].replaceAll(",", ""));
+    if (!Number.isFinite(target) || target === 0) return;
+    const decimals = (match[0].split(".")[1] || "").length;
+    const t0 = performance.now(), dur = 650;
+    const step = (t) => {
+      const p = Math.min(1, (t - t0) / dur);
+      const eased = 1 - Math.pow(1 - p, 3);
+      const current = (target * eased).toLocaleString("en-IN", { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
+      el.textContent = final.replace(match[0], current);
+      if (p < 1) requestAnimationFrame(step); else el.textContent = final;
+    };
+    requestAnimationFrame(step);
+  });
+  countersAnimated = true;
 }
 
 function networkRows() {
@@ -215,7 +299,8 @@ function networkRows() {
       || (app.networkTab === "excess" && hasExcess(row))
       || (app.networkTab === "stockout" && ["critical", "below_safety"].includes(row.status))
       || app.networkTab === "supply";
-    return textMatch && tabMatch && (!app.networkRiskOnly || row.status !== "healthy");
+    const abcMatch = !app.abcFilter || row.abc === app.abcFilter;
+    return textMatch && tabMatch && abcMatch && (!app.networkRiskOnly || row.status !== "healthy");
   }).sort((a, b) => {
     const order = { critical: 0, below_safety: 1, supply_late: 2, excess: 3, healthy: 4 };
     return order[a.status] - order[b.status] || a.name.localeCompare(b.name);
@@ -260,26 +345,41 @@ function siteCell(name, werks) {
   return `<td><strong>${escapeHtml(name)}</strong><br><small>Plant ${escapeHtml(werks)}</small></td>`;
 }
 
-function materialCell(matnr, name, sub) {
-  return `<td><div class="material-cell"><span class="material-avatar">${escapeHtml(matnr.split("-").pop().slice(0, 2))}</span><span><strong>${escapeHtml(name)}</strong><small>${escapeHtml(sub)}</small></span></div></td>`;
+function materialCell(matnr, name, sub, abc) {
+  const badge = abc ? `<i class="abc-badge abc-${abc}" title="Class ${abc} by consumption value">${abc}</i>` : "";
+  return `<td><div class="material-cell"><span><strong>${escapeHtml(name)} ${badge}</strong><small>${escapeHtml(sub)}</small></span></div></td>`;
 }
 
 function agentCell(row) {
+  if (row.asn_covered) {
+    return `<td><button class="agent-link covered" data-agent-route="material" data-material="${escapeHtml(row.matnr)}" title="An in-transit shipment covers the projected dip">✓ Covered · track shipment</button></td>`;
+  }
   const agent = recommendedAgent(row);
   return `<td><button class="agent-link" data-agent-route="${agent.route}" data-material="${escapeHtml(row.matnr)}">${escapeHtml(agent.label)} →</button></td>`;
+}
+
+function asnCell(row) {
+  if (row.asn_cover) {
+    return `<td><span class="asn-pill ok" title="Covers the projected shortage">▶ ${escapeHtml(row.asn_cover.asn_id)} · ${fmtDate(row.asn_cover.eta, true)} ✓</span></td>`;
+  }
+  if (row.asns?.length) {
+    const a = row.asns[0];
+    return `<td><span class="asn-pill" title="${escapeHtml(a.carrier)} · PO ${escapeHtml(a.ebeln)}">▶ ${nf.format(a.qty)} · ${fmtDate(a.eta, true)}</span></td>`;
+  }
+  return `<td><small>—</small></td>`;
 }
 
 const NETWORK_TABS = {
   all: {
     head() {
       const dates = (app.data.inventory.rows?.[0]?.daily_7 || []).map((p) => p.d);
-      return `<tr><th>Site name</th><th>Item name</th><th>Status</th><th>Days of supply</th>${dates.map((d) => `<th class="num">${fmtDate(d, true)}</th>`).join("")}<th>60-day health</th><th>Agent suggestion</th></tr>`;
+      return `<tr><th>Site</th><th>Material</th><th>Status</th><th>Cover</th>${dates.map((d) => `<th class="num">${fmtDate(d, true)}</th>`).join("")}<th>60-day health</th><th>Hand off to</th></tr>`;
     },
     rows() {
       const query = $("#network-search")?.value.trim().toLowerCase() || "";
       const plantRows = networkRows().map((row) => `<tr>
         ${siteCell("Chakan vehicle plant", "1000")}
-        ${materialCell(row.matnr, row.name, `${row.matnr} · ${row.meins}`)}
+        ${materialCell(row.matnr, row.name, `${row.matnr} · ${row.meins}`, row.abc)}
         <td><span class="status-pill status-${row.status}">${statusLabel[row.status] || row.status}</span></td>
         <td><strong>${row.cover_days == null ? "—" : `${row.cover_days} days`}</strong></td>
         ${(row.daily_7 || []).map((point) => `<td class="num"><span class="${point.b < 0 ? "status-pill status-short" : ""}">${nf.format(point.b)}</span></td>`).join("")}
@@ -302,43 +402,58 @@ const NETWORK_TABS = {
     },
   },
   excess: {
-    head: () => `<tr><th>Site name</th><th>Item name</th><th class="num">Stock on hand</th><th class="num">Excess over target qty</th><th class="num">Excess value</th><th>Earliest excess date</th><th>Agent suggestion</th></tr>`,
-    rows: () => networkRows().map((row) => {
-      const info = excessInfo(row);
-      return `<tr>
-        ${siteCell("Chakan vehicle plant", "1000")}
-        ${materialCell(row.matnr, row.name, `${row.matnr} · ${row.meins}`)}
-        <td class="num"><strong>${nf.format(row.stock)}</strong></td>
-        <td class="num"><span class="status-pill status-excess">${nf.format(info.qty)} ${escapeHtml(row.meins)}</span></td>
-        <td class="num"><strong>${fmtMoney(info.value)}</strong></td>
-        <td>${fmtDate(info.date)}</td>
-        ${agentCell(row)}
-      </tr>`;
-    }),
+    head: () => `<tr><th>Site</th><th>Material</th><th class="num">On hand</th><th class="num">Above target by</th><th class="num">Cash trapped</th><th>Idle from</th><th>Hand off to</th></tr>`,
+    rows: () => {
+      const query = $("#network-search")?.value.trim().toLowerCase() || "";
+      const excessRows = networkRows().map((row) => {
+        const info = excessInfo(row);
+        return `<tr>
+          ${siteCell("Chakan vehicle plant", "1000")}
+          ${materialCell(row.matnr, row.name, `${row.matnr} · ${row.meins}`, row.abc)}
+          <td class="num"><strong>${nf.format(row.stock)}</strong></td>
+          <td class="num"><span class="status-pill status-excess">${nf.format(info.qty)} ${escapeHtml(row.meins)}</span></td>
+          <td class="num"><strong>${fmtMoney(info.value)}</strong></td>
+          <td>${fmtDate(info.date)}</td>
+          ${agentCell(row)}
+        </tr>`;
+      });
+      const deadRows = (app.data?.control?.slow_dead?.items || [])
+        .filter((x) => (!query || `${x.name} ${x.matnr}`.toLowerCase().includes(query)) && (!app.abcFilter || x.abc === app.abcFilter))
+        .map((x) => `<tr>
+          ${siteCell("Chakan vehicle plant", "1000")}
+          ${materialCell(x.matnr, x.name, `${x.matnr} · ${x.meins}`, x.abc)}
+          <td class="num"><strong>${nf.format(x.stock)}</strong></td>
+          <td class="num"><span class="status-pill ${x.cls === "dead" ? "status-short" : "status-buffer"}">${x.cls === "dead" ? "Dead stock" : `Slow · ${nf.format(x.cover_days)}d cover`}</span></td>
+          <td class="num"><strong>${fmtMoney(x.tied_value)}</strong></td>
+          <td>${x.last_receipt ? `${fmtDate(x.last_receipt)}<br><small>${x.age_days} days ago</small>` : "—"}</td>
+          <td><button class="agent-link" data-agent-route="rebalance" data-material="${escapeHtml(x.matnr)}">${escapeHtml(x.rec_title)} →</button></td>
+        </tr>`);
+      return [...excessRows, ...deadRows];
+    },
   },
   stockout: {
-    head: () => `<tr><th>Site name</th><th>Item name</th><th>Status</th><th>First shortage date</th><th class="num">Deepest shortfall</th><th class="num">Days to stock-out</th><th class="num">Open exceptions</th><th>Agent suggestion</th></tr>`,
+    head: () => `<tr><th>Site</th><th>Material</th><th>Status</th><th>Runs out</th><th class="num">Deepest shortfall</th><th class="num">Days left</th><th>Inbound ASN</th><th>Hand off to</th></tr>`,
     rows: () => networkRows().map((row) => {
       const info = stockoutInfo(row);
-      return `<tr>
+      return `<tr class="${row.asn_covered ? "asn-covered" : ""}">
         ${siteCell("Chakan vehicle plant", "1000")}
-        ${materialCell(row.matnr, row.name, `${row.matnr} · ${row.meins}`)}
+        ${materialCell(row.matnr, row.name, `${row.matnr} · ${row.meins}`, row.abc)}
         <td><span class="status-pill status-${row.status}">${statusLabel[row.status] || row.status}</span></td>
         <td><strong>${info.date ? fmtDate(info.date) : "—"}</strong></td>
         <td class="num"><span class="${(info.depth || 0) < 0 ? "status-pill status-short" : ""}">${nf.format(info.depth ?? 0)} ${escapeHtml(row.meins)}</span></td>
         <td class="num"><strong>${info.days == null ? "—" : info.days}</strong></td>
-        <td class="num">${row.n_alerts || 0}</td>
+        ${asnCell(row)}
         ${agentCell(row)}
       </tr>`;
     }),
   },
   supply: {
-    head: () => `<tr><th>Site name</th><th>Item name</th><th class="num">On hand</th><th class="num">Avg daily use</th><th class="num">Days of supply</th><th class="num">Safety stock</th><th class="num">Inbound · 60d</th><th>60-day health</th><th>Agent suggestion</th></tr>`,
+    head: () => `<tr><th>Site</th><th>Material</th><th class="num">On hand</th><th class="num">Daily burn</th><th class="num">Days of cover</th><th class="num">Safety stock</th><th class="num">Inbound · 60d</th><th>60-day health</th><th>Hand off to</th></tr>`,
     rows: () => networkRows().map((row) => {
       const daily = row.demand > 0 ? row.demand / 60 : 0;
       return `<tr>
         ${siteCell("Chakan vehicle plant", "1000")}
-        ${materialCell(row.matnr, row.name, `${row.matnr} · ${row.meins}`)}
+        ${materialCell(row.matnr, row.name, `${row.matnr} · ${row.meins}`, row.abc)}
         <td class="num"><strong>${nf.format(row.stock)}</strong></td>
         <td class="num">${daily ? nf.format(Math.round(daily)) : "—"}</td>
         <td class="num"><strong class="${row.cover_days != null && row.cover_days < 7 ? "text-danger" : ""}">${row.cover_days == null ? "∞" : row.cover_days}</strong></td>
@@ -351,7 +466,25 @@ const NETWORK_TABS = {
   },
 };
 
+function renderAbcStrip() {
+  const abc = app.data?.inventory?.abc;
+  const host = $("#abc-strip");
+  if (!host) return;
+  if (!abc || app.networkTab === "map") { host.innerHTML = ""; return; }
+  host.innerHTML = `<small>ABC risk · by consumption value</small>` + ["A", "B", "C"].map((cls) => {
+    const c = abc[cls];
+    const active = app.abcFilter === cls;
+    return `<button class="abc-chip ${active ? "active" : ""} ${cls === "A" && c.at_risk ? "hot" : ""}" data-abc="${cls}" title="Stock value at risk: ${fmtMoney(c.value_at_risk)}">
+      <i class="abc-badge abc-${cls}">${cls}</i> ${c.at_risk} of ${c.materials} at risk · ${fmtMoney(c.value_at_risk)}</button>`;
+  }).join("") + (app.abcFilter ? `<button class="text-button" data-abc="">Clear filter ×</button>` : "");
+  $$("[data-abc]", host).forEach((chip) => chip.addEventListener("click", () => {
+    app.abcFilter = app.abcFilter === chip.dataset.abc ? "" : chip.dataset.abc;
+    renderNetworkTable();
+  }));
+}
+
 function renderNetworkTable() {
+  renderAbcStrip();
   const isMap = app.networkTab === "map";
   $("#network-table-wrap").hidden = isMap;
   $("#network-map").hidden = !isMap;
@@ -396,7 +529,7 @@ function renderNetworkMap() {
     return `<g class="map-node"><circle cx="${px(n)}" cy="${py(n)}" r="${r}" fill="${toneColor[n.tone]}" opacity=".92"/>${risky ? `<circle cx="${px(n)}" cy="${py(n)}" r="${r + 5}" fill="none" stroke="#cf3d3d" stroke-width="1.6" opacity=".7"/>` : ""}<text x="${px(n)}" y="${py(n) - r - 7}" text-anchor="middle" class="map-label">${escapeHtml(n.name)}</text><text x="${px(n)}" y="${py(n) + r + 14}" text-anchor="middle" class="map-sub">${escapeHtml(sub)}</text></g>`;
   }).join("");
   $("#network-map").innerHTML = `
-    <div class="map-legend"><span><i style="background:#e85a30"></i>Vehicle plant</span><span><i style="background:#27845b"></i>Depot</span><span><i style="background:#2f66d0"></i>Supplier</span><span><i style="background:#b86b14"></i>Customer</span><span><i class="lane-late"></i>Late / at-risk lane</span></div>
+    <div class="map-legend"><span><i style="background:#e85a30"></i>Vehicle plant</span><span><i style="background:#27845b"></i>Depot</span><span><i style="background:#2f66d0"></i>Vendor</span><span><i style="background:#b86b14"></i>Region yard</span><span><i class="lane-late"></i>Late / at-risk lane</span></div>
     <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Supply network map">${lanes}${dots}</svg>`;
 }
 
@@ -438,13 +571,13 @@ function renderMaterial() {
   $("#material-subtitle").textContent = plant === "1100" ? "Donor-stock view for network transfer planning." : "Inventory, demand, supply and work-in-progress.";
   $("#material-status").className = `status-pill status-${row.status}`;
   $("#material-status").textContent = plant === "1100" && donorQty ? "Transferable stock" : statusLabel[row.status] || row.status;
-  $("#scope-card").innerHTML = `<p>${plant === "1100" ? "Network donor scope" : "SAP MRP scope"}</p><div class="scope-row"><span>MRP controller</span><b>${escapeHtml(md?.header?.DISPO || "M01")}</b></div><div class="scope-row"><span>Unit</span><b>${escapeHtml(row.meins)}</b></div><div class="scope-row"><span>Planning horizon</span><b>60 days</b></div>`;
+  $("#scope-card").innerHTML = `<p>${plant === "1100" ? "Network donor scope" : "SAP MRP scope"}</p><div class="scope-row"><span>MRP controller</span><b>${escapeHtml(md?.header?.DISPO || "M01")}</b></div><div class="scope-row"><span>Unit</span><b>${escapeHtml(row.meins)}</b></div><div class="scope-row"><span>Planning horizon</span><b>60 days</b></div><div class="scope-row"><span>Safety stock</span><b>${nf.format(row.safety || 0)} ${escapeHtml(row.meins)}</b></div><div class="scope-row"><span>ABC class</span><b>${row.abc ? `<i class="abc-badge abc-${row.abc}">${row.abc}</i> by consumption value` : "—"}</b></div>`;
 
   const stats = md?.stats || {};
   const isDonor = plant === "1100";
   const coverage = isDonor ? (donorQty ? "Donor" : "0") : `${row.cover_days ?? "—"} days`;
   $("#material-metrics").innerHTML = [
-    metric("", "Days of coverage", coverage, row.safety ? `Baseline safety stock ${nf.format(row.safety)} ${row.meins}` : "No safety stock maintained"),
+    metric("", "Days of coverage", coverage, row.safety ? `Safety stock ${nf.format(row.safety)} ${row.meins}` : `Safety stock 0 ${row.meins} — none maintained`),
     metric("", "Days on hand", stats.days_on_hand == null || isDonor ? "—" : `${stats.days_on_hand} days`, `${nf.format(displayedStock)} ${row.meins} on hand at ${plantName[plant]}`),
     metric("", "Inbound transactions", nf.format(stats.inbound_tx ?? 0), `Δ to outbound = ${(stats.inbound_tx ?? 0) - (stats.outbound_tx ?? 0)} · ${nf.format(stats.inbound_units ?? 0)} ${row.meins} arriving`),
     metric("", "Outbound transactions", nf.format(stats.outbound_tx ?? 0), `${nf.format(stats.outbound_units ?? 0)} ${row.meins} planned consumption`),
@@ -455,6 +588,7 @@ function renderMaterial() {
   const primaryRec = md?.recommendations?.[0];
   $("#material-ai-note").textContent = primaryRec?.title || "No immediate action is required for this material.";
   renderOtherLocations(row, md);
+  renderAsnTracker(row, md);
   renderMaterialRecommendation(md);
   renderDaily(row, md);
   requestAnimationFrame(() => drawInventoryChart(row));
@@ -464,9 +598,48 @@ function renderOtherLocations(row, md) {
   const donor = app.network?.warehouse?.stock?.find((stock) => stock.matnr === row.matnr);
   const delivery = md?.lead_time;
   const locations = [];
+  (md?.asns || []).forEach((asn) => locations.push({
+    name: `In transit · ${asn.asn_id}`,
+    sub: `${asn.carrier} · PO ${asn.ebeln} · ETA ${fmtDate(asn.eta)}${md?.asn_cover?.asn_id === asn.asn_id ? " · covers the projected dip ✓" : ""}`,
+    qty: asn.qty, action: "ASN",
+  }));
   if (donor) locations.push({ name: "Nashik plant depot", sub: "Plant 1100 · 3-day internal transit", qty: donor.qty, action: "Transfer" });
   if (delivery?.next_delivery_qty) locations.push({ name: delivery.supplier, sub: `PO ${delivery.next_po} · arrives ${fmtDate(delivery.next_delivery)}`, qty: delivery.next_delivery_qty, action: "Inbound" });
-  $("#other-locations").innerHTML = locations.length ? locations.map((loc) => `<div class="location-row"><div><strong>${escapeHtml(loc.name)}</strong><small>${escapeHtml(loc.sub)}</small></div><b>${nf.format(loc.qty)} ${escapeHtml(row.meins)}</b><span class="status-pill status-${loc.action === "Transfer" ? "excess" : "healthy"}">${loc.action}</span></div>`).join("") : `<div class="empty-state">No transferable stock or confirmed inbound supply found.</div>`;
+  $("#other-locations").innerHTML = locations.length ? locations.map((loc) => `<div class="location-row ${loc.action === "ASN" ? "asn" : ""}"><div><strong>${escapeHtml(loc.name)}</strong><small>${escapeHtml(loc.sub)}</small></div><b>${nf.format(loc.qty)} ${escapeHtml(row.meins)}</b><span class="status-pill ${loc.action === "ASN" ? "status-ok" : loc.action === "Transfer" ? "status-excess" : "status-healthy"}">${loc.action}</span></div>`).join("") : `<div class="empty-state">No transferable stock or confirmed inbound supply found.</div>`;
+}
+
+const datsDate = (d) => d && String(d).length === 8
+  ? new Date(Date.UTC(+d.slice(0, 4), +d.slice(4, 6) - 1, +d.slice(6, 8))) : null;
+
+function renderAsnTracker(row, md) {
+  const asns = md?.asns || [];
+  $("#asn-count").textContent = `${asns.length} in transit`;
+  if (!asns.length) {
+    $("#asn-tracker").innerHTML = `<div class="empty-state">No advance shipping notices are active for this material. New ASNs appear here the moment a supplier confirms dispatch.</div>`;
+    return;
+  }
+  const today = datsDate(app.data?.inventory?.as_of) || new Date();
+  $("#asn-tracker").innerHTML = asns.map((asn) => {
+    const ordered = datsDate(asn.ordered), eta = datsDate(asn.eta);
+    let pct = 50;
+    if (ordered && eta && eta > ordered) {
+      pct = Math.round(100 * (today - ordered) / (eta - ordered));
+    }
+    const arriving = eta && eta <= today;
+    pct = arriving ? 97 : Math.min(92, Math.max(8, pct));
+    const covers = md?.asn_cover?.asn_id === asn.asn_id;
+    const chip = covers ? `<span class="status-pill status-ok">✓ Covers the projected dip</span>`
+      : arriving ? `<span class="status-pill status-healthy">Arriving today</span>`
+      : `<span class="status-pill status-supply_late" style="background:var(--blue-soft);color:var(--blue)">In transit</span>`;
+    return `<div class="asn-row ${covers ? "covers" : ""}">
+      <div class="asn-id"><strong>${escapeHtml(asn.asn_id)}</strong><small>${escapeHtml(asn.carrier)}${asn.supplier ? ` · ${escapeHtml(asn.supplier)}` : ""}</small><small>PO ${escapeHtml(asn.ebeln)}</small></div>
+      <div class="asn-progress">
+        <div class="asn-track"><i style="width:${pct}%"></i><span class="asn-truck" style="left:${pct}%">▶</span></div>
+        <div class="asn-milestones"><span><b>Ordered</b>${asn.ordered ? fmtDate(asn.ordered, true) : "—"}</span><span><b>In transit</b>${pct}% of the way</span><span><b>ETA</b>${fmtDate(asn.eta, true)}</span></div>
+      </div>
+      <div class="asn-meta"><strong>${nf.format(asn.qty)} ${escapeHtml(row.meins)}</strong>${chip}</div>
+    </div>`;
+  }).join("");
 }
 
 function renderMaterialRecommendation(md) {
@@ -585,33 +758,68 @@ function openRecs() {
   return (app.data.supply?.recs || []).filter((r) => r.status === "open");
 }
 
-function excessAlertRows() {
-  return (app.data.inventory.rows || []).filter(hasExcess)
-    .map((row) => ({ row, info: excessInfo(row) }))
-    .sort((a, b) => (b.info.value || 0) - (a.info.value || 0));
+function radarRows() {
+  const invByMatnr = Object.fromEntries((app.data.inventory.rows || []).map((r) => [r.matnr, r]));
+  const seen = new Set();
+  const out = [];
+  // 1. plant-to-plant moves: one site holds what another site needs
+  (app.data.supply?.recs || []).filter((r) => r.status === "open" && r.rtype === "transfer").forEach((rec) => {
+    seen.add(rec.matnr);
+    out.push({ matnr: rec.matnr, name: rec.mat_name, meins: rec.meins,
+      site: plantName[rec.from_werks] || "Nashik plant depot", werks: rec.from_werks || "1100",
+      qty: rec.qty, value: rec.value_inr, date: rec.need_by, action: "Rebalance",
+      tone: "healthy", row: invByMatnr[rec.matnr] });
+  });
+  // 2. excess against the plan target: liquidation candidates
+  (app.data.inventory.rows || []).filter(hasExcess).forEach((row) => {
+    if (seen.has(row.matnr)) return;
+    seen.add(row.matnr);
+    const info = excessInfo(row);
+    out.push({ matnr: row.matnr, name: row.name, meins: row.meins,
+      site: "Chakan vehicle plant", werks: "1000",
+      qty: info.qty, value: info.value, date: info.date, action: "Liquidate",
+      tone: "excess", row });
+  });
+  // 3. dead orphans & slow movers with their dispositions
+  (app.data?.control?.slow_dead?.items || []).forEach((x) => {
+    if (seen.has(x.matnr)) return;
+    seen.add(x.matnr);
+    out.push({ matnr: x.matnr, name: x.name, meins: x.meins,
+      site: "Chakan vehicle plant", werks: "1000",
+      qty: x.stock, value: x.tied_value, date: x.last_receipt, action: x.cls === "dead" ? x.rec_title : "Optimize",
+      tone: x.cls === "dead" ? "short" : "buffer", row: invByMatnr[x.matnr], dead: x });
+  });
+  return out.sort((a, b) => (b.value || 0) - (a.value || 0));
 }
 
 function renderExcessAlerts() {
-  const alerts = excessAlertRows();
-  $("#excess-alert-count").textContent = `${alerts.length} excess alert${alerts.length === 1 ? "" : "s"}`;
-  if (!alerts.some((a) => a.row.matnr === app.selectedExcess)) app.selectedExcess = alerts[0]?.row.matnr || "";
-  $("#excess-body").innerHTML = alerts.length ? alerts.map(({ row, info }) => `
-    <tr class="excess-row ${row.matnr === app.selectedExcess ? "active" : ""}" data-excess="${escapeHtml(row.matnr)}">
-      <td><strong>Chakan vehicle plant</strong><br><small>Plant 1000</small></td>
-      <td><strong>${escapeHtml(row.name)}</strong><br><small>${escapeHtml(row.matnr)}</small></td>
-      <td class="num"><span class="status-pill status-excess">${nf.format(info.qty)} ${escapeHtml(row.meins)}</span></td>
-      <td class="num"><strong>${fmtMoney(info.value)}</strong></td>
-      <td>${fmtDate(info.date)}</td>
-    </tr>`).join("") : `<tr><td colspan="5"><div class="empty-state">No excess is projected against the current plan.</div></td></tr>`;
+  const alerts = radarRows();
+  $("#excess-alert-count").textContent = `${alerts.length} position${alerts.length === 1 ? "" : "s"}`;
+  if (!alerts.some((a) => a.matnr === app.selectedExcess)) app.selectedExcess = alerts[0]?.matnr || "";
+  $("#excess-body").innerHTML = alerts.length ? alerts.map((a) => `
+    <tr class="excess-row ${a.matnr === app.selectedExcess ? "active" : ""}" data-excess="${escapeHtml(a.matnr)}">
+      <td><strong>${escapeHtml(a.site)}</strong><br><small>Plant ${escapeHtml(a.werks)}</small></td>
+      <td><strong>${escapeHtml(a.name)}</strong><br><small>${escapeHtml(a.matnr)}</small></td>
+      <td class="num"><strong>${nf.format(a.qty)} ${escapeHtml(a.meins)}</strong></td>
+      <td class="num"><strong>${fmtMoney(a.value)}</strong></td>
+      <td>${a.date ? fmtDate(a.date) : "—"}</td>
+      <td><span class="status-pill status-${a.tone}">${escapeHtml(a.action)}</span></td>
+    </tr>`).join("") : `<tr><td colspan="6"><div class="empty-state">Nothing needs rebalancing, liquidation, or disposition right now.</div></td></tr>`;
   $$('[data-excess]', $("#excess-body")).forEach((tr) => tr.addEventListener("click", () => {
     app.selectedExcess = tr.dataset.excess;
-    const rec = (app.data.supply?.recs || []).find((r) => r.matnr === tr.dataset.excess && r.status === "open");
+    const rec = (app.data.supply?.recs || []).find((r) => r.matnr === tr.dataset.excess && r.status === "open" && r.rtype !== "buy");
+    const dead = (app.data?.control?.slow_dead?.items || []).find((x) => x.matnr === tr.dataset.excess);
     if (rec) { app.rebalanceTab = rec.rtype === "reduce" ? "liquidate" : "moves"; app.selectedRec = rec.rec_id; }
+    else if (dead) {
+      app.rebalanceTab = dead.cls === "dead" ? "liquidate" : "dead";
+      if (dead.cls === "dead") app.selectedRec = dead.matnr; else app.selectedDead = dead.matnr;
+    }
     renderRebalance();
   }));
-  const selected = alerts.find((a) => a.row.matnr === app.selectedExcess);
-  $("#excess-chart-title").textContent = selected ? `${selected.row.name} · projected inventory` : "Projected inventory";
-  requestAnimationFrame(() => drawExcessChart(selected));
+  const selected = alerts.find((a) => a.matnr === app.selectedExcess);
+  const chartAlert = selected?.row ? { row: selected.row, info: excessInfo(selected.row) } : null;
+  $("#excess-chart-title").textContent = selected ? `${selected.name} · planned inventory` : "Planned inventory";
+  requestAnimationFrame(() => drawExcessChart(chartAlert));
 }
 
 function drawExcessChart(alert) {
@@ -663,21 +871,85 @@ function drawExcessChart(alert) {
 function renderRebalance() {
   renderExcessAlerts();
   const recs = openRecs();
-  const moves = recs.filter((r) => r.rtype !== "reduce");
-  const liquidate = recs.filter((r) => r.rtype === "reduce");
-  const opportunity = liquidate.reduce((sum, r) => sum + (r.value_inr || 0), 0);
+  // moves are strictly plant-to-plant: stock one site holds that another needs
+  const moves = recs.filter((r) => r.rtype === "transfer");
+  const reduces = recs.filter((r) => r.rtype === "reduce");
+  const slowDead = app.data?.control?.slow_dead || { items: [], capital: 0 };
+  const orphans = slowDead.items.filter((x) => x.cls === "dead");
+  const slows = slowDead.items.filter((x) => x.cls === "slow");
+  const opportunity = reduces.reduce((sum, r) => sum + (r.value_inr || 0), 0) + (slowDead.capital || 0);
   $("#capital-opportunity").textContent = fmtMoney(opportunity);
   $("#move-tab-count").textContent = moves.length;
-  $("#liquidate-tab-count").textContent = liquidate.length;
+  $("#liquidate-tab-count").textContent = reduces.length + orphans.length;
+  $("#dead-tab-count").textContent = slows.length;
   $("#move-tab-count").closest("button").classList.toggle("active", app.rebalanceTab === "moves");
   $("#liquidate-tab-count").closest("button").classList.toggle("active", app.rebalanceTab === "liquidate");
+  $("#dead-tab-count").closest("button").classList.toggle("active", app.rebalanceTab === "dead");
   const query = $("#rebalance-search")?.value.trim().toLowerCase() || "";
-  const list = (app.rebalanceTab === "moves" ? moves : liquidate).filter((r) => `${r.mat_name} ${r.matnr} ${r.rationale}`.toLowerCase().includes(query));
+
+  if (app.rebalanceTab === "dead") {
+    const list = slows.filter((x) => `${x.name} ${x.matnr} ${x.rec_title}`.toLowerCase().includes(query));
+    if (!list.some((x) => x.matnr === app.selectedDead)) app.selectedDead = list[0]?.matnr || "";
+    $("#rebalance-list-title").textContent = "Slow movers to optimise";
+    $("#rebalance-list").innerHTML = list.length ? list.map((x) => `<button class="opportunity-row ${x.matnr === app.selectedDead ? "active" : ""}" data-dead-id="${escapeHtml(x.matnr)}"><span class="opp-icon">◔</span><span><h4>${escapeHtml(x.name)} ${x.abc ? `<i class="abc-badge abc-${x.abc}">${x.abc}</i>` : ""}</h4><p>${nf.format(x.cover_days)} days of cover on hand${x.age_days != null ? ` · last receipt ${x.age_days} days ago` : ""}</p><span class="opp-meta">Slow mover · ${escapeHtml(x.rec_title)}</span></span><span class="opp-value"><strong>${nf.format(x.stock)} ${escapeHtml(x.meins)}</strong><small>${fmtMoney(x.tied_value)} tied up</small></span></button>`).join("") : `<div class="empty-state">No slow movers — every stocked SKU turns over inside ${60} days.</div>`;
+    $$('[data-dead-id]', $("#rebalance-list")).forEach((button) => button.addEventListener("click", () => { app.selectedDead = button.dataset.deadId; renderRebalance(); }));
+    renderSlowPanel(list.find((x) => x.matnr === app.selectedDead));
+    return;
+  }
+
+  if (app.rebalanceTab === "liquidate") {
+    // safe cancellations of open supply + orphan SKUs with no demand at all
+    const items = [
+      ...reduces.map((r) => ({ kind: "rec", id: r.rec_id, r })),
+      ...orphans.map((x) => ({ kind: "orphan", id: x.matnr, x })),
+    ].filter((it) => (it.kind === "rec"
+      ? `${it.r.mat_name} ${it.r.matnr} ${it.r.rationale}`
+      : `${it.x.name} ${it.x.matnr} ${it.x.rec_title}`).toLowerCase().includes(query));
+    if (!items.some((it) => it.id === app.selectedRec)) app.selectedRec = items[0]?.id || "";
+    $("#rebalance-list-title").textContent = "Excess & orphan stock to exit";
+    $("#rebalance-list").innerHTML = items.length ? items.map((it) => it.kind === "rec"
+      ? `<button class="opportunity-row ${it.id === app.selectedRec ? "active" : ""}" data-sel-id="${escapeHtml(it.id)}"><span class="opp-icon">↓</span><span><h4>${escapeHtml(it.r.mat_name)}</h4><p>${escapeHtml(it.r.rationale)}</p><span class="opp-meta">${escapeHtml(it.r.priority)} · Safe cancellation · ${escapeHtml(it.r.confidence)}</span></span><span class="opp-value"><strong>${nf.format(it.r.qty)} ${escapeHtml(it.r.meins)}</strong><small>${fmtMoney(it.r.value_inr)} released</small></span></button>`
+      : `<button class="opportunity-row ${it.id === app.selectedRec ? "active" : ""}" data-sel-id="${escapeHtml(it.id)}"><span class="opp-icon">◼</span><span><h4>${escapeHtml(it.x.name)} ${it.x.abc ? `<i class="abc-badge abc-${it.x.abc}">${it.x.abc}</i>` : ""}</h4><p>Orphan SKU — no demand in the past or next 60 days${it.x.age_days != null ? ` · last receipt ${it.x.age_days} days ago` : ""}</p><span class="opp-meta">Dead stock · ${escapeHtml(it.x.rec_title)}</span></span><span class="opp-value"><strong>${nf.format(it.x.stock)} ${escapeHtml(it.x.meins)}</strong><small>${fmtMoney(it.x.tied_value)} tied up</small></span></button>`).join("")
+      : `<div class="empty-state">No excess supply or orphan stock to exit.</div>`;
+    $$('[data-sel-id]', $("#rebalance-list")).forEach((button) => button.addEventListener("click", () => { app.selectedRec = button.dataset.selId; renderRebalance(); }));
+    const selected = items.find((it) => it.id === app.selectedRec);
+    if (selected?.kind === "orphan") renderDeadPanel(selected.x);
+    else renderRecommendationPanel(selected?.r);
+    return;
+  }
+
+  const list = moves.filter((r) => `${r.mat_name} ${r.matnr} ${r.rationale}`.toLowerCase().includes(query));
   if (!list.some((r) => r.rec_id === app.selectedRec)) app.selectedRec = list[0]?.rec_id || "";
-  $("#rebalance-list-title").textContent = app.rebalanceTab === "moves" ? "Network opportunities" : "Excess to liquidate";
-  $("#rebalance-list").innerHTML = list.length ? list.map((r) => `<button class="opportunity-row ${r.rec_id === app.selectedRec ? "active" : ""}" data-rec-id="${r.rec_id}" data-kind="${r.rtype}"><span class="opp-icon">${r.rtype === "transfer" ? "⇄" : r.rtype === "buy" ? "+" : "↓"}</span><span><h4>${escapeHtml(r.mat_name)}</h4><p>${escapeHtml(r.rationale)}</p><span class="opp-meta">${escapeHtml(r.priority)} · ${r.rtype === "transfer" ? "Internal transfer" : r.rtype === "buy" ? "External coverage" : "Safe cancellation"} · ${escapeHtml(r.confidence)}</span></span><span class="opp-value"><strong>${nf.format(r.qty)} ${escapeHtml(r.meins)}</strong><small>${r.rtype === "reduce" ? `${fmtMoney(r.value_inr)} released` : `${fmtMoney(r.value_inr)} protected`}</small></span></button>`).join("") : `<div class="empty-state">No open recommendations in this view.</div>`;
+  $("#rebalance-list-title").textContent = "Plant-to-plant moves";
+  $("#rebalance-list").innerHTML = list.length ? list.map((r) => `<button class="opportunity-row ${r.rec_id === app.selectedRec ? "active" : ""}" data-rec-id="${r.rec_id}" data-kind="${r.rtype}"><span class="opp-icon">⇄</span><span><h4>${escapeHtml(r.mat_name)}</h4><p>${escapeHtml(r.rationale)}</p><span class="opp-meta">${escapeHtml(r.priority)} · ${escapeHtml(plantName[r.from_werks] || "Sister plant")} → ${escapeHtml(plantName["1000"])} · ${escapeHtml(r.confidence)}</span></span><span class="opp-value"><strong>${nf.format(r.qty)} ${escapeHtml(r.meins)}</strong><small>${fmtMoney(r.value_inr)} protected</small></span></button>`).join("") : `<div class="empty-state">No plant currently holds stock another plant needs — the network is balanced.</div>`;
   $$('[data-rec-id]', $("#rebalance-list")).forEach((button) => button.addEventListener("click", () => { app.selectedRec = button.dataset.recId; renderRebalance(); }));
   renderRecommendationPanel(list.find((r) => r.rec_id === app.selectedRec));
+}
+
+function renderSlowPanel(item) {
+  const host = $("#recommendation-panel");
+  if (!item) { host.innerHTML = `<div class="empty-state">Select a slow mover to see the agent's optimisation plays.</div>`; return; }
+  const aging = item.age_days != null ? `${item.age_days} days since last receipt` : "No receipts on record";
+  host.innerHTML = `<div class="rec-panel-head"><div><span class="ai-badge">✦ AI optimisation plays</span><h3>${escapeHtml(item.rec_title)}</h3><p>${escapeHtml(item.name)} · ${escapeHtml(item.matnr)}</p></div><div class="confidence"><strong>Slow mover</strong>${escapeHtml(aging)}</div></div>
+    <div class="impact-grid"><div class="impact-stat"><small>Days of cover</small><strong>${nf.format(item.cover_days)}</strong></div><div class="impact-stat"><small>Capital tied up</small><strong>${fmtMoney(item.tied_value)}</strong></div><div class="impact-stat"><small>On hand</small><strong>${nf.format(item.stock)} ${escapeHtml(item.meins)}</strong></div><div class="impact-stat"><small>Planned demand · 60d</small><strong>${nf.format(item.demand)} ${escapeHtml(item.meins)}</strong></div></div>
+    <div class="why-box"><strong>✦ WHY THE AGENT FLAGS THIS</strong><p>${escapeHtml(item.rec_reason)}</p></div>
+    <div class="plays-list">${(item.strategies || []).map((s, i) => `<div class="play-row"><span class="play-index">${i + 1}</span><div><strong>${escapeHtml(s.title)}</strong><p>${escapeHtml(s.note)}</p></div></div>`).join("") || `<div class="empty-state">No optimisation plays available.</div>`}</div>
+    <div class="rec-actions"><button class="outline-button" data-dead-work="${escapeHtml(item.matnr)}">Assign to a peer</button><button class="primary-button" data-dead-open="${escapeHtml(item.matnr)}">Open in Material agent <span>→</span></button></div>`;
+  $('[data-dead-work]', host).addEventListener("click", () => { gotoRoute("resolution", item.matnr); toast("Optimisation plan shared in the Resolution Hub.", "Assigned"); });
+  $('[data-dead-open]', host).addEventListener("click", () => gotoRoute("material", item.matnr));
+}
+
+function renderDeadPanel(item) {
+  const host = $("#recommendation-panel");
+  if (!item) { host.innerHTML = `<div class="empty-state">Select a position to see the disposition review.</div>`; return; }
+  const aging = item.age_days != null ? `${item.age_days} days since last receipt` : "No receipts on record";
+  host.innerHTML = `<div class="rec-panel-head"><div><span class="ai-badge">✦ Disposition review</span><h3>${escapeHtml(item.rec_title)}</h3><p>${escapeHtml(item.name)} · ${escapeHtml(item.matnr)}</p></div><div class="confidence"><strong>${item.cls === "dead" ? "Dead stock" : "Slow mover"}</strong>${escapeHtml(aging)}</div></div>
+    <div class="impact-grid"><div class="impact-stat"><small>Capital tied up</small><strong>${fmtMoney(item.tied_value)}</strong></div><div class="impact-stat"><small>On hand</small><strong>${nf.format(item.stock)} ${escapeHtml(item.meins)}</strong></div><div class="impact-stat"><small>${item.cls === "dead" ? "Planned demand · 60d" : "Days of cover"}</small><strong>${item.cls === "dead" ? "0" : nf.format(item.cover_days)}</strong></div><div class="impact-stat"><small>Inventory age</small><strong>${item.age_days != null ? `${item.age_days} days` : "Unknown"}</strong></div></div>
+    ${item.vendor ? `<div class="move-flow"><div class="location-box"><small>Last supplier</small><strong>${escapeHtml(item.vendor)}</strong><span>Last receipt ${item.last_receipt ? fmtDate(item.last_receipt) : "—"}</span></div><div class="flow-arrow">→</div><div class="location-box"><small>Disposition</small><strong>${escapeHtml(item.rec_title)}</strong><span>Capital back to the plan</span></div></div>` : ""}
+    <div class="why-box"><strong>✦ WHY THE AGENT FLAGS THIS</strong><p>${escapeHtml(item.rec_reason)}</p></div>
+    <div class="rec-actions"><button class="outline-button" data-dead-work="${escapeHtml(item.matnr)}">Assign to a peer</button><button class="primary-button" data-dead-open="${escapeHtml(item.matnr)}">Open in Material agent <span>→</span></button></div>`;
+  $('[data-dead-work]', host).addEventListener("click", () => { gotoRoute("resolution", item.matnr); toast("Disposition review shared in the Resolution Hub.", "Assigned"); });
+  $('[data-dead-open]', host).addEventListener("click", () => gotoRoute("material", item.matnr));
 }
 
 function renderRecommendationPanel(rec) {
@@ -805,12 +1077,18 @@ async function executeAction({ rec, action, button }) {
 const dats2iso = (d) => d && String(d).length === 8 ? `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}` : "";
 const iso2dats = (iso) => (iso || "").replaceAll("-", "");
 
+const PO_STAGES = ["✦ Reading the 60-day plan…", "✦ Scoring suppliers on delivery record…", "✦ Sizing the order to the target…", "✦ Pricing & scheduling delivery…"];
+
 async function openPoDraftDialog() {
   const button = $("#ai-po-btn");
   button.disabled = true;
-  button.textContent = "✦ Drafting…";
+  let stage = 0;
+  button.textContent = PO_STAGES[0];
+  const stager = setInterval(() => { button.textContent = PO_STAGES[Math.min(++stage, PO_STAGES.length - 1)]; }, 650);
+  tickerFlash("Drafting a purchase order…");
   try {
     const draft = await request(`/api/materials/${encodeURIComponent(app.selectedMaterial)}/po-draft`);
+    clearInterval(stager);
     const dialog = $("#action-dialog");
     $("#dialog-content").innerHTML = `<div class="dialog-body">
       <span class="ai-badge">✦ AI-drafted purchase order${draft.source === "supply_planner" ? " · from today’s plan" : ""}</span>
@@ -858,6 +1136,7 @@ async function openPoDraftDialog() {
   } catch (error) {
     toast(error.message, "Cannot draft PO");
   } finally {
+    clearInterval(stager);
     button.disabled = false;
     button.textContent = "✦ Draft purchase order (AI)";
   }
@@ -881,6 +1160,505 @@ async function runDailyReview() {
   }
 }
 
+// ---------------------------------------------------------------- daily digest
+
+async function loadDigest(force = false) {
+  if (app.digest && !force) { renderDigest(); return; }
+  $("#digest-stories").innerHTML = `<div class="skeleton-tile"><i></i><i class="wide"></i><i></i></div>`.repeat(3);
+  try {
+    app.digest = await request("/api/digest");
+    renderDigest();
+  } catch (error) {
+    $("#digest-stories").innerHTML = `<div class="empty-state">The briefing could not be written: ${escapeHtml(error.message)}</div>`;
+  }
+}
+
+// ---------------------------------------------------------------- dataset page
+
+const DATASET_TABLE_NOTES = {
+  MARA: "Master list of every part and vehicle",
+  MAKT: "Plain-language name for each part",
+  MARC: "Planning rules per plant — safety stock, lead time, who plans it",
+  MARD: "What's on the shelf right now, per storage location",
+  MBEW: "What each part is worth, in ₹",
+  MAST: "Links a product to its recipe",
+  STKO: "Recipe header — base quantity and status",
+  STPO: "Recipe lines — which parts go in, and how many",
+  VBAK: "Build-program order — model, volume and value committed",
+  VBAP: "Program lines — which vehicle, how many, at what value",
+  VBEP: "Weekly build targets, week by week",
+  KNA1: "Where finished vehicles go — the company's regional yards",
+  PLAF: "Planned orders — what MRP intends to build or buy",
+  AFKO: "Live production orders — dates and quantities",
+  AFPO: "What each production order delivers",
+  RESB: "Parts each order will pull from stock",
+  EBAN: "Purchase requests waiting to become orders",
+  EKKO: "Purchase order header — supplier, date, payment terms",
+  EKPO: "Purchase order lines — part, quantity, price",
+  EKET: "Supplier delivery promises, date by date",
+  EKBE: "Goods-receipt history — what actually arrived, and when",
+  LFA1: "Supplier directory — the Tier-1 vendors",
+  MDKP: "One planning file per part — header of the day-by-day view",
+  MDTB: "The day-by-day stock projection, with warning flags",
+  T458A: "Dictionary of the warning messages",
+  ZCAUSE: "Problems the agent found, with diagnosis and impact",
+  ZACTION: "Fixes the agent proposed — approved, rejected or executed",
+  ZSPLAN: "Supply plans — buy, transfer or reduce recommendations",
+  ZLOG: "Audit trail of everything the agent and users did",
+  ZCONFIG: "Agent settings — approval rules and limits",
+};
+
+const DATASET_MODULES = [
+  { name: "The build program", tag: "SAP SD · Demand", icon: "◈",
+    blurb: "Head office commits weekly build targets per model, dispatched to the company's regional vehicle yards. These are the goals the plants must hit — everything else works back from them.",
+    tables: ["VBAK", "VBAP", "VBEP", "KNA1"] },
+  { name: "Product recipes", tag: "SAP PP · Bills of material", icon: "☰",
+    blurb: "Every vehicle is assembled from in-house aggregates (engines, gearboxes, battery packs), and every aggregate from bought-in parts — a two-level recipe.",
+    tables: ["MAST", "STKO", "STPO"] },
+  { name: "Making", tag: "SAP PP · Production", icon: "⚙",
+    blurb: "Production orders build the vehicles and aggregates. Each order reserves exactly the parts it will consume, so shortages can be traced to a specific build.",
+    tables: ["AFKO", "AFPO", "PLAF", "RESB"] },
+  { name: "Buying", tag: "SAP MM · Purchasing", icon: "⇣",
+    blurb: "Open purchase orders with promised delivery dates, plus months of receipt history — so you can see which suppliers actually deliver on time.",
+    tables: ["EBAN", "EKKO", "EKPO", "EKET", "EKBE", "LFA1"] },
+  { name: "Parts catalogue & stock", tag: "SAP MM · Materials", icon: "▦",
+    blurb: "Who every part is: its name, its planning rules at each plant, how many sit on the shelf today, and what they are worth.",
+    tables: ["MARA", "MAKT", "MARC", "MARD", "MBEW"] },
+  { name: "The daily plan", tag: "SAP PP · MRP results", icon: "◷",
+    blurb: "SAP's stock/requirements view (the MD04 screen): a day-by-day balance for every part, with a warning message wherever something will go wrong.",
+    tables: ["MDKP", "MDTB", "T458A"] },
+  { name: "Compass workspace", tag: "Custom Z-tables", icon: "✦",
+    blurb: "Not standard SAP — this is where Compass keeps its own findings, proposed fixes and audit trail. Real SAP projects name their custom tables Z* too.",
+    tables: ["ZCAUSE", "ZACTION", "ZSPLAN", "ZLOG", "ZCONFIG"] },
+];
+
+const DATASET_STORYLINES = [
+  ["Supplier running late", "Dashboard mouldings, door trims and bumpers from one supplier arrive two weeks after the line needs them."],
+  ["Lead time on paper is wrong", "Castings supposedly take 7 days; receipt history shows about 24. Orders raised on the paper number are already overdue."],
+  ["Out-of-date safety stock", "A fastener kit carries a safety cushion five times its real usage, setting off phantom shortage alarms."],
+  ["Bought too much", "That inflated cushion also triggered an oil-filter order nobody actually needs."],
+  ["Stock in the wrong plant", "Chakan is short of engine ECUs while the Nashik depot holds plenty — a transfer beats a new buy."],
+  ["Planned order stuck in the past", "A purchase plan for hose clamps slipped past its start date and nobody converted it into a real order."],
+  ["Good stock stuck in quality", "Seat sets failed incoming inspection and sit blocked in the warehouse while the line runs dry."],
+  ["Gap below the minimum order", "The battery-cell shortfall is smaller than the supplier's minimum order quantity — someone has to decide."],
+  ["Two suppliers, one reliable", "Tyre history alternates between a chronically late main supplier and a punctual alternate."],
+  ["A program got scrapped", "CNG kits were bought for a planned production increase that head office later cancelled — the stock is now surplus."],
+  ["Dead stock from old models", "Halogen lamps and CD head units from discontinued variants: stocked, valued, never used."],
+  ["Most parts just behave", "The majority of materials run smoothly, so the troubled ones stand out — like real life."],
+];
+
+const DATASET_USES_LIVE = [
+  ["Spot problems before the line stops", "The control tower reads the day-by-day plan and flags run-out risk, late supply and excess for every part."],
+  ["Explain why, not just what", "The agent walks orders, receipts and planning rules to say “this PO lands two weeks late” or “this safety stock is stale”."],
+  ["Propose fixes a person approves", "Resolution Hub: expedite an order, transfer from Nashik, fix a lead time, release blocked stock — every action approved, logged and undoable."],
+  ["Plan 60 days ahead per material", "The material workbench charts the projected balance from stock, incoming orders and planned consumption."],
+  ["Check suppliers against reality", "Promised lead times are compared with actual receipt history to show who really delivers on time."],
+  ["Move stock where it works harder", "Rebalance weighs both plants' stock and demand, values each move, and lines up liquidation for excess and slow movers."],
+  ["Draft purchase orders", "The AI drafts a purchase order with supplier, quantity and price pre-filled from the data, for a person to confirm."],
+  ["Brief the team every morning", "The Daily Digest and the copilot answer questions from the same tables — one source of truth."],
+];
+
+const DATASET_SCM_DOMAINS = [
+  { name: "Plan — the build program", icon: "◔", copy: "Everything starts with the weekly targets per model and when each batch is due.",
+    items: [
+      ["Sense program shifts early", "Target history per model shows which vehicles are ramping up and which are winding down.", ["VBAK", "VBEP"]],
+      ["Target vs. confirmed", "Where confirmed weekly output falls short of the target — goal risk visible before month-end.", ["VBEP"]],
+      ["One production & supply plan", "Balance the six-week build schedule against factory output and vendor deliveries in a single view.", ["VBEP", "AFKO", "EKET"]],
+      ["Scrapped-program ripple", "When head office pulls a program, trace which purchases and builds instantly became surplus.", ["VBAP", "EKPO"]],
+    ] },
+  { name: "Inventory", icon: "▦", copy: "The classic questions: how much to hold, where to hold it, and what it costs to be wrong.",
+    items: [
+      ["Right-size every safety stock", "Use service levels and real demand swings to set the cushion per part — not just fix the one that's obviously stale.", ["MARC", "RESB"]],
+      ["ABC / XYZ segmentation", "Split parts by value and by demand steadiness, then give each class its own stocking rule.", ["MBEW", "RESB"]],
+      ["Days-of-cover heatmap", "One glance across every part and both plants: where stock is fat, where it's thin, and when it flips.", ["MDTB", "MARD"]],
+      ["Cash in quality limbo", "Age and value of stock blocked in inspection, by supplier — money parked in the warehouse.", ["MARD", "LFA1"]],
+      ["Where to hold the buffer", "Line-side at Chakan or pooled at the Nashik depot — a two-plant stocking strategy per part.", ["MARD", "MARC"]],
+    ] },
+  { name: "Source — buying & suppliers", icon: "⇣", copy: "Whom to buy from, how much at a time, and what it does to cash.",
+    items: [
+      ["Supplier scorecards", "An on-time-delivery league table across all vendors, from promise vs. receipt — to guide who gets the next contract.", ["EKET", "EKBE"]],
+      ["Split the business two ways", "Set dual-sourcing shares from measured reliability, not gut feel — the tyre history is already in there.", ["EKBE", "LFA1"]],
+      ["MOQ & lot-size tuning", "Weigh supplier minimum-order rules against the cost of holding stock you don't need yet.", ["MARC", "MBEW"]],
+      ["Price-variance watch", "Spot purchase prices drifting away from each part's standard cost before the month-end surprise.", ["EKPO", "MBEW"]],
+    ] },
+  { name: "Make — production", icon: "⚙", copy: "Turning parts into vehicles — and knowing exactly what stops when a part is missing.",
+    items: [
+      ["Line-stoppage countdown", "Trace each missing part to the exact builds and vehicle orders it stops, and the revenue behind them.", ["RESB", "STPO", "VBAP"]],
+      ["Which build slips, and why", "Pegging links every shortage to specific program commitments — so allocation can follow priority, not chance.", ["RESB", "VBAK"]],
+      ["Slipped-order monitor", "Planned orders that drifted past their start date, aging day by day until someone converts or kills them.", ["PLAF"]],
+      ["Program-pegged EV builds", "The EV models are built to order — follow each committed vehicle from program line to production order.", ["AFPO", "VBAK"]],
+    ] },
+  { name: "Deliver — logistics", icon: "⇄", copy: "Trucks in, trucks out, and trucks between the two plants.",
+    items: [
+      ["Inbound control tower", "Every shipment in transit against its promised date — late trucks flagged before they reach the gate.", ["EKET", "EKBE"]],
+      ["Truck vs. new order", "When a plant-to-plant transfer from Nashik beats buying again: transit time against supplier lead time.", ["MARD", "EKKO"]],
+      ["Dispatch readiness", "This week's dispatch targets against finished vehicles actually on hand — catch the miss on Monday, not Friday.", ["VBEP", "MARD"]],
+      ["Milk-run consolidation", "Group buys from vendors in the same city into shared truck routes and fewer part-empty trips.", ["LFA1", "EKET"]],
+      ["On-time by region", "Promised vs. likely handover per region yard — see which goal slips before it slips.", ["VBEP", "MDTB"]],
+    ] },
+  { name: "Money & what-if", icon: "₹", copy: "The same tables read as rupees instead of quantities.",
+    items: [
+      ["What a vehicle really costs", "Roll the recipe against part prices and compare with the selling price for a live margin per model.", ["STPO", "MBEW", "VBAP"]],
+      ["Working-capital dashboard", "Stock value, days of inventory and avoidable spend in one place — the CFO view of the warehouse.", ["MBEW", "MARD"]],
+      ["Cash-flow forecast", "Open order values plus payment terms show when money actually leaves the bank.", ["EKKO", "EKET"]],
+      ["What-if simulations", "Re-run the planning engine with changed lead times, dates or demand and compare outcomes before committing.", ["MDTB"]],
+    ] },
+];
+
+async function loadDataset(force = false) {
+  if (app.dataset && !force) { renderDataset(); return; }
+  try {
+    app.dataset = await request("/api/dataset");
+    renderDataset();
+  } catch (error) {
+    $("#dataset-root").innerHTML = `<div class="empty-state">The dataset overview could not be loaded: ${escapeHtml(error.message)}</div>`;
+  }
+}
+
+function renderDataset() {
+  const ds = app.dataset;
+  const f = ds.facts;
+  const maxRows = Math.max(...Object.values(ds.tables).map((t) => t.rows), 1);
+  const bar = (rows) => rows ? Math.max(4, Math.round(96 * Math.log(rows + 1) / Math.log(maxRows + 1))) : 0;
+  const zTables = Object.keys(ds.tables).filter((n) => n.startsWith("Z")).length;
+
+  const moduleCard = (m) => `
+    <article class="ds-module">
+      <header><span class="ds-module-icon">${m.icon}</span><div><h3>${escapeHtml(m.name)}</h3><small>${escapeHtml(m.tag)}</small></div></header>
+      <p>${escapeHtml(m.blurb)}</p>
+      <div class="ds-table-list">
+        ${m.tables.map((t) => `
+          <div class="ds-table-row" title="${escapeHtml(DATASET_TABLE_NOTES[t] || "")}">
+            <code>${t}</code>
+            <span class="ds-table-note">${escapeHtml(DATASET_TABLE_NOTES[t] || "")}</span>
+            <span class="ds-table-cols">${ds.tables[t].cols} cols</span>
+            <span class="ds-table-count"><i style="width:${bar(ds.tables[t].rows)}px"></i><b>${nf.format(ds.tables[t].rows)}</b></span>
+          </div>`).join("")}
+      </div>
+    </article>`;
+
+  const domainCard = (dom) => `
+    <article class="ds-domain">
+      <header><span class="ds-module-icon">${dom.icon}</span><div><h3>${escapeHtml(dom.name)}</h3><small>${escapeHtml(dom.copy)}</small></div></header>
+      ${dom.items.map(([title, copy, refs]) => `
+        <div class="ds-scn">
+          <div class="ds-scn-head"><strong>${escapeHtml(title)}</strong><span>${(refs || []).map((r) => `<code>${r}</code>`).join("")}</span></div>
+          <p>${escapeHtml(copy)}</p>
+        </div>`).join("")}
+    </article>`;
+
+  $("#dataset-root").innerHTML = `
+    <div class="ds-hero">
+      <div>
+        <span class="ai-badge inverse">▤ Reference · the synthetic dataset</span>
+        <h2>A fictional carmaker. Real SAP shape.</h2>
+        <p>Every screen in Compass runs on a synthetic copy of the SAP tables a vehicle manufacturer would use. The company — <b>Sahyadri Motors</b> — is invented: it simply has to build vehicles to a weekly program set by head office. Assembly lines at the Chakan plant do the work, the Nashik depot backs it up, and vendors supply the parts. The table names, fields, keys and business logic are the real thing. No actual company data anywhere.</p>
+      </div>
+      <div class="hero-stat"><small>Data in the system</small><strong>${nf.format(ds.total_rows)} rows</strong><span>across ${ds.total_tables} tables · ${nf.format(ds.total_cols)} columns</span></div>
+    </div>
+
+    <div class="metric-grid ds-metrics">
+      ${metric("▤", "SAP tables", `${ds.total_tables - zTables} + ${zTables}`, `${ds.total_tables - zTables} standard SAP · ${zTables} custom Z-tables`)}
+      ${metric("▦", "Materials", nf.format(f.materials), `${f.vehicles} vehicles · ${f.aggregates} aggregates · ${f.purchased} bought-in parts`)}
+      ${metric("⚑", "Supply network", `${f.vendors + f.customers + f.plants}`, `${f.plants} plants · ${f.vendors} vendors · ${f.customers} region yards`)}
+      ${metric("◷", "Purchase history", `${nf.format(f.receipts)} receipts`, `~${Math.round(f.history_days / 30)} months of delivery track record`)}
+    </div>
+
+    <section class="section-card">
+      <div class="section-heading">
+        <div><span class="section-index">▤</span><div><h2>How the data hangs together</h2><p>Seven groups of tables, one story: a build target becomes a production order, a build consumes parts, parts get bought from vendors — and the plan watches every day.</p></div></div>
+      </div>
+      <div class="ds-flow" aria-hidden="true">
+        <span>Targets set per model</span><b>→</b><span>Recipes say what's needed</span><b>→</b><span>Assembly lines build</span><b>→</b><span>Vendors fill the gaps</span><b>→</b><span>The plan flags trouble</span><b>→</b><span>Compass acts</span>
+      </div>
+      <div class="ds-modules">${DATASET_MODULES.map(moduleCard).join("")}</div>
+    </section>
+
+    <section class="section-card">
+      <div class="section-heading">
+        <div><span class="section-index">≋</span><div><h2>How real does it feel?</h2><p>Real enough to demo every planner workflow — and honest about what's simplified.</p></div></div>
+      </div>
+      <div class="ds-real-grid">
+        <div class="ds-real">
+          <h3><span class="ds-tick">✓</span> True to real SAP</h3>
+          <ul>
+            <li>Real table and field names — MATNR is the part number, WERKS the plant — with the same keys real SAP uses.</li>
+            <li>Document numbers in genuine SAP ranges: sales orders 9,000,xxx · purchase orders 45,000,001xx · production orders 1,000,1xx.</li>
+            <li>The standard MRP warning codes (05, 07, 10, 15, 20, 96…) grouped exactly as SAP's exception monitor shows them.</li>
+            <li>A consistent multi-level supply chain: ${f.vehicles} vehicles built from ${f.aggregates} aggregates and ${f.purchased} bought-in parts via ${nf.format(f.bom_links)} recipe lines — every day's balance adds up.</li>
+            <li>~${Math.round(f.history_days / 30)} months of receipt history, so supplier reliability is measured, not asserted.</li>
+            <li>Business texture: ₹ prices (${fmtMoney(f.stock_value)} of stock on hand), Indian vendors and plant cities, payment terms, a scrapped build program, quality-blocked lots, leftovers from discontinued models.</li>
+          </ul>
+        </div>
+        <div class="ds-real">
+          <h3><span class="ds-tick soft">◦</span> Kept simple on purpose</h3>
+          <ul>
+            <li>Each table carries the commonly used columns; real SAP tables drag along hundreds we don't need.</li>
+            <li>The warning number is stored on the plan line itself — real SAP derives it on screen at display time.</li>
+            <li>It lives in a small local database file, not a real SAP system: no user management, one currency, no change documents.</li>
+            <li>No factory capacity, batches or serial numbers — the focus is material flow, not shop-floor scheduling.</li>
+            <li>Regenerated on demand from a fixed seed: dates always look current, and every rebuild gives identical data.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <div class="section-heading">
+        <div><span class="section-index danger">⚠</span><div><h2>Twelve storylines are seeded in</h2><p>The data isn't uniformly tidy — it hides the real messes a supply-chain team deals with, so Compass has something worth finding.</p></div></div>
+      </div>
+      <div class="ds-story-grid">
+        ${DATASET_STORYLINES.map(([t, c], i) => `<div class="ds-story"><b>${String(i + 1).padStart(2, "0")}</b><div><strong>${escapeHtml(t)}</strong><p>${escapeHtml(c)}</p></div></div>`).join("")}
+      </div>
+    </section>
+
+    <section class="section-card">
+      <div class="section-heading">
+        <div><span class="section-index dark">↳</span><div><h2>Working in Compass today</h2><p>Every use case below is already running against these tables — click through the app and you'll walk each one.</p></div></div>
+      </div>
+      <div class="ds-live-grid">
+        ${DATASET_USES_LIVE.map(([title, copy]) => `
+          <div class="ds-use live"><strong>${escapeHtml(title)}</strong><p>${escapeHtml(copy)}</p></div>`).join("")}
+      </div>
+    </section>
+
+    <section class="section-card">
+      <div class="section-heading">
+        <div><span class="section-index">✚</span><div><h2>The wider SCM playbook</h2><p>Scenarios the same tables can power next — no new data needed — grouped the way supply-chain teams work: plan, stock, buy, build, move, and count the money.</p></div></div>
+      </div>
+      <div class="ds-domains">${DATASET_SCM_DOMAINS.map(domainCard).join("")}</div>
+    </section>`;
+}
+
+function digestChartSvg(chart) {
+  if (!chart) return "";
+  const tones = { ok: "#27845b", warn: "#b86b14", danger: "#cf3d3d", "": "#2f66d0" };
+  const fmt = (v) => chart.format === "money" ? fmtMoney(v) : chart.format === "pct" ? `${nf.format(v)}%` : nf.format(v);
+  if (chart.type === "donut") {
+    const total = chart.items.reduce((s, i) => s + (i.value || 0), 0) || 1;
+    const R = 46, C = 2 * Math.PI * R;
+    let offset = 0;
+    const segs = chart.items.map((item) => {
+      const frac = (item.value || 0) / total;
+      const seg = `<circle cx="60" cy="60" r="${R}" fill="none" stroke="${tones[item.tone || ""]}" stroke-width="15" stroke-dasharray="${(frac * C).toFixed(1)} ${C.toFixed(1)}" stroke-dashoffset="${(-offset * C).toFixed(1)}" transform="rotate(-90 60 60)"/>`;
+      offset += frac;
+      return seg;
+    }).join("");
+    const legend = chart.items.map((item) => `<div class="donut-leg"><i style="background:${tones[item.tone || ""]}"></i><span>${escapeHtml(item.label)}</span><b>${fmt(item.value)}</b></div>`).join("");
+    return `<div class="digest-donut"><svg viewBox="0 0 120 120" role="img" aria-label="${escapeHtml(chart.title)}">${segs}<text x="60" y="57" text-anchor="middle" class="donut-big">${nf.format(total)}</text><text x="60" y="72" text-anchor="middle" class="donut-small">materials</text></svg><div>${legend}</div></div>`;
+  }
+  if (chart.type === "stack") {
+    const max = Math.max(...chart.items.map((i) => (i.ok || 0) + (i.risk || 0)), 1);
+    return chart.items.map((item) => {
+      const total = (item.ok || 0) + (item.risk || 0);
+      return `<div class="viz-bar-row"><small>${escapeHtml(item.label)}</small><div class="viz-bar stacked" style="width:${Math.max(8, 100 * total / max)}%"><i class="ok" style="width:${total ? 100 * (item.ok || 0) / total : 0}%"></i><i class="danger" style="width:${total ? 100 * (item.risk || 0) / total : 0}%"></i></div><b>${item.ok}/${total}</b></div>`;
+    }).join("") + `<div class="stack-leg"><span><i style="background:#27845b"></i>Covered</span><span><i style="background:#cf3d3d"></i>Flagged</span></div>`;
+  }
+  const max = Math.max(...chart.items.map((i) => i.value || 0), 1);
+  return chart.items.map((item) => `<div class="viz-bar-row"><small title="${escapeHtml(item.label)}">${escapeHtml(item.label)}</small><div class="viz-bar"><i class="${item.tone || ""}" style="width:${Math.max(3, 100 * (item.value || 0) / max)}%"></i></div><b>${fmt(item.value)}</b></div>`).join("");
+}
+
+function renderDigest() {
+  const digest = app.digest;
+  if (!digest) return;
+  $("#digest-date").textContent = digest.date;
+  $("#digest-generated").textContent = `Written by the agents · plan of ${fmtDate(digest.as_of)}`;
+  const audiences = digest.audiences;
+  $("#digest-tabs").innerHTML = Object.entries(audiences).map(([key, a]) =>
+    `<button class="digest-tab ${key === app.digestAudience ? "active" : ""}" data-audience="${key}" role="tab">${escapeHtml(a.label)}</button>`).join("");
+  $$("[data-audience]").forEach((tab) => tab.addEventListener("click", () => { app.digestAudience = tab.dataset.audience; renderDigest(); }));
+  const stories = audiences[app.digestAudience]?.stories || [];
+  $("#digest-strapline").textContent = {
+    leader: "The three numbers that matter before the 9am stand-up — health, capital, and control.",
+    buyer: "What to order, who to chase, and what's already on a truck.",
+    planner: "Where the plan breaks, where it's already saved, and what to move.",
+  }[app.digestAudience] || "";
+  $("#digest-stories").innerHTML = stories.map((s, i) => `
+    <article class="digest-story">
+      <div class="digest-story-copy">
+        <span class="digest-tag">${escapeHtml(s.tag)}</span>
+        <h3>${escapeHtml(s.headline)}</h3>
+        <ul class="digest-bullets">${s.bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join("")}</ul>
+        <p class="digest-body">${escapeHtml(s.body)}</p>
+        <button class="digest-explore" data-digest-route="${escapeHtml(s.route)}">${escapeHtml(s.cta)} <span>→</span></button>
+      </div>
+      ${s.chart ? `<div class="digest-chart"><small>${escapeHtml(s.chart.title)}</small>${digestChartSvg(s.chart)}</div>` : `<div class="digest-chart quiet"><span class="digest-quiet-glyph">✦</span><small>Governed by design — every agent action is logged, verified, and undoable.</small></div>`}
+    </article>`).join("");
+  $$("[data-digest-route]").forEach((button) => button.addEventListener("click", () => gotoRoute(button.dataset.digestRoute)));
+}
+
+// ---------------------------------------------------------------- copilot chat
+
+const COPILOT_CHIPS = [
+  ["Status", "status"], ["Shortages", "shortages"], ["Idle stock", "excess"],
+  ["Dead stock", "dead stock"], ["ABC risk", "abc"], ["Inbound ASNs", "asn"],
+  ["Run review", "scan"],
+];
+let copilotGreeted = false;
+
+function toggleCopilot(open) {
+  const drawer = $("#copilot-drawer");
+  const show = open ?? drawer.hidden;
+  drawer.hidden = !show;
+  $("#copilot-fab").classList.toggle("hidden", show);
+  if (show) {
+    $("#copilot-status").textContent = `Online · watching ${app.data?.inventory?.total ?? "the"} materials`;
+    $("#copilot-chips").innerHTML = COPILOT_CHIPS.map(([label, cmd]) => `<button class="chip" data-chip="${escapeHtml(cmd)}">${escapeHtml(label)}</button>`).join("");
+    $$("[data-chip]").forEach((chip) => chip.addEventListener("click", () => sendCopilot(chip.dataset.chip)));
+    if (!copilotGreeted) {
+      copilotGreeted = true;
+      copilotMessage("agent", "I'm across the whole plan — every material, PO, and build target. Ask me anything, or tap a shortcut below.");
+    }
+    $("#copilot-text").focus();
+  }
+}
+
+function copilotMessage(role, text, route, matnr, viz) {
+  const host = $("#copilot-messages");
+  const el = document.createElement("div");
+  el.className = `msg ${role}`;
+  host.append(el);
+  const finish = () => { appendViz(el, viz); appendRouteChip(el, route, matnr); host.scrollTop = host.scrollHeight; };
+  if (role === "agent" && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    // typewriter reveal, then the chart and the optional deep-link chip
+    let i = 0;
+    const type = () => {
+      i = Math.min(text.length, i + 3);
+      el.textContent = text.slice(0, i);
+      host.scrollTop = host.scrollHeight;
+      if (i < text.length) setTimeout(type, 14);
+      else finish();
+    };
+    type();
+  } else {
+    el.textContent = text;
+    if (role === "agent") finish();
+  }
+  host.scrollTop = host.scrollHeight;
+}
+
+function appendViz(el, viz) {
+  if (!viz) return;
+  const wrap = document.createElement("div");
+  wrap.className = "copilot-viz";
+  if (viz.title) {
+    const cap = document.createElement("small");
+    cap.textContent = viz.title;
+    wrap.append(cap);
+  }
+  if (viz.type === "bars" && viz.items?.length) {
+    const max = Math.max(...viz.items.map((item) => item.value || 0), 1);
+    viz.items.forEach((item) => {
+      const rowEl = document.createElement("div");
+      rowEl.className = "viz-bar-row";
+      const value = viz.format === "money" ? fmtMoney(item.value) : nf.format(item.value);
+      rowEl.innerHTML = `<small title="${escapeHtml(item.label)}">${escapeHtml(item.label)}</small><div class="viz-bar"><i class="${item.tone || ""}" style="width:${Math.max(3, 100 * (item.value || 0) / max)}%"></i></div><b>${escapeHtml(value)}</b>`;
+      wrap.append(rowEl);
+    });
+  } else if (viz.type === "spark" && viz.points?.length) {
+    const points = viz.points;
+    const W = 250, H = 76, PAD = 6;
+    const values = points.map((p) => p.b).concat([viz.safety || 0, 0]);
+    const min = Math.min(...values), max = Math.max(...values);
+    const x = (i) => PAD + (i / Math.max(1, points.length - 1)) * (W - 2 * PAD);
+    const y = (v) => PAD + ((max - v) / Math.max(1, max - min)) * (H - 2 * PAD);
+    const path = points.map((p, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(p.b).toFixed(1)}`).join(" ");
+    const zero = y(0);
+    const safety = viz.safety ? y(viz.safety) : null;
+    wrap.innerHTML += `<svg viewBox="0 0 ${W} ${H}" class="viz-spark" role="img" aria-label="${escapeHtml(viz.title || "projection")}">
+      ${min < 0 ? `<rect x="${PAD}" y="${zero}" width="${W - 2 * PAD}" height="${H - PAD - zero}" fill="rgba(207,61,61,.08)"/>` : ""}
+      <line x1="${PAD}" y1="${zero}" x2="${W - PAD}" y2="${zero}" stroke="#cf3d3d" stroke-dasharray="3 3" stroke-width="1"/>
+      ${safety != null ? `<line x1="${PAD}" y1="${safety}" x2="${W - PAD}" y2="${safety}" stroke="#c9c7c5" stroke-dasharray="2 3" stroke-width="1"/>` : ""}
+      <path d="${path}" fill="none" stroke="#2f66d0" stroke-width="1.8" stroke-linejoin="round"/>
+    </svg>
+    <div class="viz-axis"><span>${fmtDate(points[0].d, true)}</span><span>${fmtDate(points[points.length - 1].d, true)}</span></div>`;
+  }
+  el.append(wrap);
+}
+
+function appendRouteChip(el, route, matnr) {
+  if (!route) return;
+  const btn = document.createElement("button");
+  btn.className = "chip jump";
+  btn.textContent = route === "material" ? "Open in Material agent →" : route === "rebalance" ? "Open Rebalance agent →" : "Open →";
+  btn.addEventListener("click", () => { toggleCopilot(false); gotoRoute(route, matnr); });
+  el.append(btn);
+}
+
+async function sendCopilot(text) {
+  const value = (text || $("#copilot-text").value).trim();
+  if (!value) return;
+  $("#copilot-text").value = "";
+  copilotMessage("user", value);
+  const host = $("#copilot-messages");
+  const typing = document.createElement("div");
+  typing.className = "msg agent typing";
+  typing.innerHTML = "<span></span><span></span><span></span>";
+  host.append(typing);
+  host.scrollTop = host.scrollHeight;
+  try {
+    const response = await request("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: value }) });
+    typing.remove();
+    copilotMessage("agent", response.reply, response.route, response.matnr, response.viz);
+    if (response.trigger_scan) runDailyReview();
+  } catch (error) {
+    typing.remove();
+    copilotMessage("agent", `Something went wrong: ${error.message}`);
+  }
+}
+
+// ---------------------------------------------------------------- autopilot panel
+
+const AUTOPILOT_TYPES = [
+  ["expedite_po", "Expedite purchase orders", "Pull in a confirmed receipt when the plan needs it sooner"],
+  ["create_sto", "Create stock transfers", "Move stock from the depot when it beats buying"],
+  ["fix_safety_stock", "Correct safety-stock settings", "Fix master-data buffers the plan has outgrown"],
+  ["fix_leadtime", "Correct planning lead times", "Align SAP lead times with what suppliers actually do"],
+  ["convert_planned_to_pr", "Convert planned orders", "Turn planned orders into requisitions on schedule"],
+];
+
+function renderAutopilotState() {
+  const cfg = app.data?.config || {};
+  const el = $("#autopilot-state");
+  if (el) el.textContent = cfg.auto_execute_enabled ? `On · ≤${fmtMoney(cfg.max_auto_value_inr)}` : "Off";
+}
+
+function openAutopilotDialog() {
+  const cfg = app.data?.config || {};
+  const autos = app.data?.kpis?.auto_executed || 0;
+  $("#dialog-content").innerHTML = `<div class="dialog-body">
+    <span class="ai-badge">⚙ Autopilot governance</span>
+    <h2>What may the agent do on its own?</h2>
+    <p>Autopilot lets the agent execute <b>low-risk</b> actions below your value limit without waiting for approval. Everything it does is logged, verified against a fresh plan run, and undoable. High-risk or high-value actions always wait for their named approver.</p>
+    <label class="switch-row"><input type="checkbox" id="ap-enabled" ${cfg.auto_execute_enabled ? "checked" : ""}><span><strong>Enable autopilot</strong><small>${autos} action${autos === 1 ? "" : "s"} executed autonomously so far</small></span></label>
+    <label class="field-label">Value limit per action (₹)<input type="number" id="ap-max" min="0" step="5000" value="${cfg.max_auto_value_inr ?? 50000}"></label>
+    <div class="ap-types">${AUTOPILOT_TYPES.map(([key, label, note]) => `<label class="switch-row small"><input type="checkbox" data-ap-type="${key}" ${(cfg.auto_allowed_types || []).includes(key) ? "checked" : ""}><span><strong>${escapeHtml(label)}</strong><small>${escapeHtml(note)}</small></span></label>`).join("")}</div>
+    <div class="dialog-actions"><button class="outline-button" id="dialog-cancel">Cancel</button><button class="primary-button" id="dialog-confirm">Save autopilot rules</button></div>
+  </div>`;
+  const dialog = $("#action-dialog");
+  dialog.showModal();
+  $("#dialog-cancel").addEventListener("click", () => dialog.close());
+  $("#dialog-confirm").addEventListener("click", async () => {
+    const button = $("#dialog-confirm");
+    button.disabled = true;
+    button.textContent = "Saving…";
+    try {
+      await request("/api/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
+        auto_execute_enabled: $("#ap-enabled").checked,
+        max_auto_value_inr: Number($("#ap-max").value) || 0,
+        auto_allowed_types: $$("[data-ap-type]").filter((x) => x.checked).map((x) => x.dataset.apType),
+      }) });
+      dialog.close();
+      toast($("#ap-enabled").checked ? "Autopilot is on — the agent will handle low-risk actions inside your limits." : "Autopilot is off — every action now waits for approval.", "Governance updated");
+      await boot({ quiet: true });
+    } catch (error) {
+      toast(error.message, "Could not save");
+      button.disabled = false;
+      button.textContent = "Save autopilot rules";
+    }
+  });
+}
+
 // null-safe binding: a missing node skips its handler instead of throwing,
 // so one absent element can never halt the script before boot()
 function on(selector, event, handler) {
@@ -891,7 +1669,25 @@ function on(selector, event, handler) {
 
 function bindEvents() {
   $$('[data-route]').forEach((button) => button.addEventListener("click", () => gotoRoute(button.dataset.route)));
-  on("#mobile-menu", "click", () => document.body.classList.toggle("nav-open"));
+  on("#mobile-menu", "click", () => {
+    // on desktop this button only appears while the panel is closed — reopen it;
+    // on mobile it keeps driving the slide-in drawer
+    if (document.body.classList.contains("sidebar-collapsed") && window.innerWidth > 900) {
+      document.body.classList.remove("sidebar-collapsed");
+      try { localStorage.setItem("compass-sidebar", "open"); } catch {}
+    } else {
+      document.body.classList.toggle("nav-open");
+    }
+  });
+  on("#sidebar-collapse", "click", () => {
+    document.body.classList.add("sidebar-collapsed");
+    try { localStorage.setItem("compass-sidebar", "closed"); } catch {}
+  });
+  try {
+    if (localStorage.getItem("compass-sidebar") === "closed" && window.innerWidth > 900) {
+      document.body.classList.add("sidebar-collapsed");
+    }
+  } catch {}
   on("#daily-review", "click", runDailyReview);
   on("#network-search", "input", renderNetworkTable);
   on("#network-filter", "click", () => { app.networkRiskOnly = !app.networkRiskOnly; $("#network-filter").style.background = app.networkRiskOnly ? "var(--accent-soft)" : ""; renderNetworkTable(); });
@@ -917,10 +1713,15 @@ function bindEvents() {
   $$('[data-work-filter]').forEach((button) => button.addEventListener("click", () => { app.workFilter = button.dataset.workFilter; $$('[data-work-filter]').forEach((x) => x.classList.toggle("active", x === button)); renderWorkflow(); }));
   on("#work-search", "input", renderWorkflow);
   on("#refresh-work", "click", () => boot({ quiet: true }));
+  on("#copilot-fab", "click", () => toggleCopilot(true));
+  on("#copilot-close", "click", () => toggleCopilot(false));
+  on("#copilot-form", "submit", (event) => { event.preventDefault(); sendCopilot(); });
+  on("#autopilot-btn", "click", openAutopilotDialog);
   let resizeTimer;
   window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => {
     drawInventoryChart(selectedInventoryRow());
-    drawExcessChart(excessAlertRows().find((a) => a.row.matnr === app.selectedExcess));
+    const radarSel = radarRows().find((a) => a.matnr === app.selectedExcess);
+    drawExcessChart(radarSel?.row ? { row: radarSel.row, info: excessInfo(radarSel.row) } : null);
   }, 120); });
 }
 

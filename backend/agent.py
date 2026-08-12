@@ -505,9 +505,9 @@ def _reasoning(conn, c: dict, today: date) -> str:
         lines.append("Traced through the plan: " + c["hops"][0] +
                      (f" (+{len(c['hops'])-1} more chains)" if len(c["hops"]) > 1 else ""))
     if c.get("revenue"):
-        lines.append(f"If nothing changes, Rs {c['revenue']:,.0f} of customer orders "
-                     f"are at risk across {len(c.get('sales', []))} order group(s); "
-                     f"line-stoppage risk is {c['stoppage']}.")
+        lines.append(f"If nothing changes, Rs {c['revenue']:,.0f} of committed "
+                     f"vehicle builds are at risk across {len(c.get('sales', []))} "
+                     f"program group(s); line-stoppage risk is {c['stoppage']}.")
     if c.get("working_capital"):
         lines.append(f"Cash tied up by the inflated target: "
                      f"~Rs {c['working_capital']:,.0f}.")
@@ -542,7 +542,7 @@ def build_action(conn, results: dict, c: dict, today: date) -> dict | None:
                         _po_price(conn, line["EBELN"], line["EBELP"])
             claimed.append({"matnr": e["MATNR"], "ausnr": e["AUSNR"], "delnr": e["DELNR"]})
         title = "Pull the late deliveries forward to the dates production needs"
-        tradeoffs = ("+ Protects customer schedules without changing any settings. "
+        tradeoffs = ("+ Protects the build schedule without changing any settings. "
                      "- Likely an expedite/freight surcharge; leans on supplier "
                      "goodwill, and the new date still needs their confirmation.")
 

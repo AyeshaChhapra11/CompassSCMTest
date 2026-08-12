@@ -8,7 +8,7 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23e85a30'/%3E%3Ctext x='16' y='22' font-family='Arial' font-size='17' font-weight='800' fill='white' text-anchor='middle'%3EC%3C/text%3E%3C/svg%3E">
   <link rel="preconnect" href="https://api.fontshare.com">
   <link href="https://api.fontshare.com/v2/css?f[]=satoshi@400,500,600,700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/styles.css?v=5">
+  <link rel="stylesheet" href="/static/styles.css?v=15">
 </head>
 <body>
   <div class="app-shell">
@@ -17,6 +17,7 @@
         <span class="brand-mark">C</span>
         <span class="brand-copy"><strong>Compass</strong><small>Inventory intelligence</small></span>
       </button>
+      <button class="sidebar-collapse" id="sidebar-collapse" aria-label="Close side panel" title="Close side panel">«</button>
 
       <nav class="nav-list">
         <p class="nav-label">Agents</p>
@@ -25,6 +26,7 @@
         <button class="nav-item" data-route="rebalance"><span class="nav-icon">⇄</span><span>Rebalance Agent</span><small id="nav-move-count">—</small></button>
         <p class="nav-label workspace-label">Workspace</p>
         <button class="nav-item" data-route="resolution"><span class="nav-icon">✓</span><span>Resolution Hub</span><small id="nav-work-count">—</small></button>
+        <button class="nav-item" data-route="digest"><span class="nav-icon">☉</span><span>Daily Digest</span></button>
       </nav>
 
       <div class="sidebar-foot">
@@ -41,7 +43,9 @@
           <h1 id="page-title">Network control tower</h1>
         </div>
         <div class="top-actions">
+          <span class="agent-ticker" id="agent-ticker"><i class="tick-dot"></i><em id="agent-ticker-text">Agent warming up…</em></span>
           <span class="data-pill"><i></i> SAP data synced <b id="as-of">—</b></span>
+          <button class="outline-button dataset-button" data-route="dataset" title="What's inside the synthetic SAP dataset"><span>▤</span> Dataset</button>
           <button class="icon-button" aria-label="Search">⌕</button>
           <button class="icon-button notification" data-route="resolution" aria-label="Open resolution hub">♢<b id="top-work-count">0</b></button>
           <button class="primary-button" id="daily-review">Run AI review <span>↗</span></button>
@@ -51,31 +55,31 @@
       <div class="page-stack">
         <section class="page active" id="page-inventory" data-page="inventory">
           <div class="section-heading intro-heading">
-            <div><span class="section-index">01</span><div><h2>State of network</h2><p>A live, consolidated view of materials, locations, and supply health.</p></div></div>
+            <div><span class="section-index">01</span><div><h2>Network pulse</h2><p>Every material, site, and supplier the agent is tracking — one heartbeat.</p></div></div>
             <button class="text-button" data-route="material">Open material workbench <span>→</span></button>
           </div>
           <div class="metric-grid" id="network-metrics"></div>
 
           <section class="section-card risk-card">
             <div class="section-heading">
-              <div><span class="section-index danger">02</span><div><h2>Inventory value at risk</h2><p>Pro-active alerts on deviations that lead to stock-outs, waste, or excess if not addressed.</p></div></div>
-              <button class="primary-button" data-route="rebalance">Take action now (Rebalance) <span>→</span></button>
+              <div><span class="section-index danger">02</span><div><h2>Caught before it costs you</h2><p>Deviations the agent intercepted — missed shipments, idle stock, and spend it can still recall.</p></div></div>
             </div>
             <div class="risk-summary six" id="risk-summary"></div>
           </section>
 
           <section class="section-card deepdive-card">
             <div class="section-heading deep-head">
-              <div><span class="section-index dark">03</span><div><h2>Network deep dive</h2><p>Projected inventory by material, with the next best agent already selected.</p></div></div>
+              <div><span class="section-index dark">03</span><div><h2>Projection explorer</h2><p>Each material’s next 60 days, with the right agent already picked for the fix.</p></div></div>
               <div class="table-tools"><label class="search-box">⌕<input id="network-search" type="search" placeholder="Search material"></label><button class="icon-button" id="network-filter" title="Show risks only">≡</button></div>
             </div>
             <div class="subtabs" id="network-tabs">
-              <button class="active" data-network-tab="all">Total network overview</button>
-              <button data-network-tab="excess">Excess overview</button>
-              <button data-network-tab="stockout">Stock-out overview</button>
-              <button data-network-tab="supply">Days of supply</button>
-              <button data-network-tab="map">Map</button>
+              <button class="active" data-network-tab="all">Whole network</button>
+              <button data-network-tab="excess">Overstock</button>
+              <button data-network-tab="stockout">Run-out risk</button>
+              <button data-network-tab="supply">Coverage</button>
+              <button data-network-tab="map">Network map</button>
             </div>
+            <div class="abc-strip" id="abc-strip"></div>
             <div class="table-wrap" id="network-table-wrap">
               <table class="data-table network-table">
                 <thead id="network-head"></thead>
@@ -89,7 +93,7 @@
         <section class="page" id="page-material" data-page="material">
           <div class="workbench-layout">
             <aside class="selector-panel">
-              <div class="selector-title"><span class="section-index">01</span><div><h2>Select scope</h2><p>Choose a plant and material.</p></div></div>
+              <div class="selector-title"><span class="section-index">01</span><div><h2>Select scope</h2><p>Point the agent at a plant and material.</p></div></div>
               <label class="field-label">Plant<select id="plant-select"><option value="1000">Chakan vehicle plant · 1000</option><option value="1100">Nashik plant depot · 1100</option></select></label>
               <label class="field-label">Material<select id="material-select"></select></label>
               <div class="scope-card" id="scope-card"></div>
@@ -104,19 +108,23 @@
                 <span class="status-pill" id="material-status">Loading</span>
               </div>
               <div class="subtabs material-tabs">
-                <button class="active" data-material-tab="overview">Inventory level overview</button>
-                <button data-material-tab="daily">Daily inventory management</button>
+                <button class="active" data-material-tab="overview">Position &amp; 60-day plan</button>
+                <button data-material-tab="daily">Day-by-day plan</button>
               </div>
 
               <div class="material-pane active" id="material-overview">
                 <div class="metric-grid compact" id="material-metrics"></div>
                 <section class="chart-card">
-                  <div class="chart-head"><div><h3>Inventory timeline</h3><p>Projected physical balance with every planned receipt and consumption.</p></div><div class="chart-tools"><label class="check-label"><input type="checkbox" id="oos-toggle" checked> Show “out of stock” line</label><div class="chart-legend"><span><i class="line inventory"></i>Inventory</span><span><i class="line po"></i>Purchase order</span><span><i class="line production"></i>Production receipt</span><span><i class="line safety"></i>Safety stock</span><span><i class="dot shortage"></i>Out of stock</span></div></div></div>
+                  <div class="chart-head"><div><h3>60-day plan</h3><p>Straight from the planning system — planned balance, receipts, and consumption.</p></div><div class="chart-tools"><label class="check-label"><input type="checkbox" id="oos-toggle" checked> Mark stock-out level</label><div class="chart-legend"><span><i class="line inventory"></i>Projected balance</span><span><i class="line po"></i>Purchase order</span><span><i class="line production"></i>Production receipt</span><span><i class="line safety"></i>Safety stock</span><span><i class="dot shortage"></i>Stock-out</span></div></div></div>
                   <canvas id="inventory-chart" height="240" aria-label="Projected inventory timeline"></canvas>
                 </section>
+                <section class="detail-card asn-tracker-card">
+                  <div class="detail-head"><div><h3>Active shipments · ASN tracking</h3><p>Advance shipping notices in transit for this material, live against the plan.</p></div><span class="status-pill status-ok" id="asn-count">0 in transit</span></div>
+                  <div id="asn-tracker"></div>
+                </section>
                 <div class="two-column-detail">
-                  <section class="detail-card"><div class="detail-head"><div><h3>Available at other locations</h3><p>Transferable stock across the network.</p></div><button class="text-button" data-route="rebalance">Ask Rebalance <span>→</span></button></div><div id="other-locations"></div></section>
-                  <section class="detail-card"><div class="detail-head"><div><h3>AI recommendation</h3><p>Best action using the full 60-day plan.</p></div><span class="ai-badge">✦ AI</span></div><div id="material-recommendation"></div></section>
+                  <section class="detail-card"><div class="detail-head"><div><h3>Stock elsewhere in the network</h3><p>What the agent could move here instead of buying.</p></div><button class="text-button" data-route="rebalance">Ask Rebalance <span>→</span></button></div><div id="other-locations"></div></section>
+                  <section class="detail-card"><div class="detail-head"><div><h3>The agent’s call</h3><p>Best next action from the full 60-day plan.</p></div><span class="ai-badge">✦ AI</span></div><div id="material-recommendation"></div></section>
                 </div>
               </div>
 
@@ -135,26 +143,26 @@
           </div>
           <section class="section-card excess-alerts-card">
             <div class="section-heading">
-              <div><span class="section-index">01</span><div><h2>All network excess alerts</h2><p>Live deviations propagated through the 60-day plan to anticipate future projected inventory.</p></div></div>
-              <span class="status-pill status-excess" id="excess-alert-count">0 alerts</span>
+              <div><span class="section-index">01</span><div><h2>Idle stock radar</h2><p>Every material across the network that needs rebalancing, liquidation, or a disposition — ranked by value.</p></div></div>
+              <span class="status-pill status-excess" id="excess-alert-count">0 positions</span>
             </div>
             <div class="excess-split">
               <div class="table-wrap excess-table-wrap">
                 <table class="data-table excess-table">
-                  <thead><tr><th>Site name</th><th>Item name</th><th class="num">Excess over target qty</th><th class="num">Excess value</th><th>Earliest excess date</th></tr></thead>
+                  <thead><tr><th>Site</th><th>Material</th><th class="num">Quantity</th><th class="num">Value</th><th>Date</th><th>Action</th></tr></thead>
                   <tbody id="excess-body"></tbody>
                 </table>
               </div>
               <div class="excess-chart-pane">
-                <div class="chart-head"><div><h3 id="excess-chart-title">Projected inventory</h3><p>Blue is projected balance; dashed amber is the excess target.</p></div></div>
+                <div class="chart-head"><div><h3 id="excess-chart-title">Projected inventory</h3><p>Blue is the projected balance; amber marks where inventory stops working.</p></div></div>
                 <canvas id="excess-chart" height="230" aria-label="Projected inventory for the selected excess alert"></canvas>
               </div>
             </div>
           </section>
           <div class="section-heading intro-heading reposition-heading">
-            <div><span class="section-index">02</span><div><h2>Repositioning recommendations</h2><p>For each disruption, Rebalance AI offers a remediation — gain context, accept, and execute.</p></div></div>
+            <div><span class="section-index">02</span><div><h2>The agent’s move plan</h2><p>Each move is pre-checked against demand, transit time, safety stock, and cash impact.</p></div></div>
           </div>
-          <div class="subtabs rebalance-tabs"><button class="active" data-rebalance-tab="moves">Rebalance network <b id="move-tab-count">0</b></button><button data-rebalance-tab="liquidate">Liquidate excess <b id="liquidate-tab-count">0</b></button></div>
+          <div class="subtabs rebalance-tabs"><button class="active" data-rebalance-tab="moves">Rebalance network <b id="move-tab-count">0</b></button><button data-rebalance-tab="liquidate">Liquidate excess <b id="liquidate-tab-count">0</b></button><button data-rebalance-tab="dead">Slow movers · AI plays <b id="dead-tab-count">0</b></button></div>
           <div class="rebalance-grid">
             <section class="alert-list-card">
               <div class="list-head"><div><h3 id="rebalance-list-title">Network opportunities</h3><p>Select an AI recommendation to inspect the impact.</p></div><label class="search-box">⌕<input id="rebalance-search" type="search" placeholder="Search"></label></div>
@@ -172,9 +180,35 @@
           <div class="resolution-stats" id="resolution-stats"></div>
           <div class="resolution-toolbar">
             <div class="filter-group"><button class="filter-button active" data-work-filter="all">All work</button><button class="filter-button" data-work-filter="P1">Priority P1</button><button class="filter-button" data-work-filter="mine">Assigned to me</button><button class="filter-button" data-work-filter="ai">AI actions</button></div>
-            <div><label class="search-box">⌕<input id="work-search" type="search" placeholder="Search work"></label><button class="outline-button" id="refresh-work">Refresh</button></div>
+            <div><button class="outline-button" id="autopilot-btn">⚙ Autopilot · <b id="autopilot-state">Off</b></button><label class="search-box">⌕<input id="work-search" type="search" placeholder="Search work"></label><button class="outline-button" id="refresh-work">Refresh</button></div>
           </div>
           <div class="kanban" id="kanban"></div>
+        </section>
+
+        <section class="page" id="page-digest" data-page="digest">
+          <div class="digest-masthead">
+            <div class="digest-brand">
+              <span class="digest-glyph">☉</span>
+              <div>
+                <p class="digest-kicker">Compass · Morning briefing</p>
+                <h2>Compass Daily Digest</h2>
+                <p class="digest-date" id="digest-date">—</p>
+              </div>
+            </div>
+            <div class="digest-masthead-side">
+              <svg viewBox="0 0 160 44" class="digest-decor" aria-hidden="true"><polyline points="0,34 18,28 34,31 52,20 70,24 88,12 106,18 124,8 142,14 160,6" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><circle cx="88" cy="12" r="3" fill="currentColor"/></svg>
+              <small id="digest-generated">Written by the agents from the live plan</small>
+            </div>
+          </div>
+          <div class="digest-tabs" id="digest-tabs" role="tablist"></div>
+          <p class="digest-strapline" id="digest-strapline">Stories for the people who act on them — every number pulled from this morning’s plan.</p>
+          <div class="digest-stories" id="digest-stories"></div>
+        </section>
+
+        <section class="page" id="page-dataset" data-page="dataset">
+          <div id="dataset-root">
+            <div class="skeleton-tile"><i class="wide"></i><i></i><i></i></div>
+          </div>
         </section>
       </div>
     </main>
@@ -185,7 +219,15 @@
     <div id="dialog-content"></div>
   </dialog>
 
+  <button class="copilot-fab" id="copilot-fab" aria-label="Ask Compass copilot">✦<span>Ask Compass</span></button>
+  <aside class="copilot-drawer" id="copilot-drawer" hidden aria-label="Compass copilot">
+    <header class="copilot-head"><div><span class="ai-glyph pulse">✦</span><div><strong>Compass copilot</strong><small id="copilot-status">Online</small></div></div><button class="icon-button" id="copilot-close" aria-label="Close copilot">×</button></header>
+    <div class="copilot-messages" id="copilot-messages"></div>
+    <div class="copilot-chips" id="copilot-chips"></div>
+    <form class="copilot-input" id="copilot-form"><input id="copilot-text" placeholder="Ask about a material, shortages, idle stock…" autocomplete="off"><button class="primary-button" type="submit">↑</button></form>
+  </aside>
+
   <div class="toast-region" id="toast-region" aria-live="polite"></div>
-  <script src="/static/app.js?v=5"></script>
+  <script src="/static/app.js?v=15"></script>
 </body>
 </html>

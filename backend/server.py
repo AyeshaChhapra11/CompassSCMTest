@@ -30,6 +30,72 @@ def conn_():
     return db.get_conn()
 
 
+# ---------------------------------------------------------------- ASN (advance shipping notices)
+
+ASN_CARRIERS = ["BlueDart Surface", "Gati Logistics", "VRL Freight", "SafeExpress"]
+
+
+def _ensure_asns(conn):
+    """Synthetic inbound shipping notices layered over open PO schedule lines.
+    Seeded deterministically once per dataset: the earliest open line per
+    material that is due inside three weeks is 'already on a truck'."""
+    conn.execute("""CREATE TABLE IF NOT EXISTS ZASN (
+        ASN_ID TEXT PRIMARY KEY, EBELN TEXT, EBELP TEXT, MATNR TEXT,
+        QTY REAL, ETA TEXT, CARRIER TEXT, STATUS TEXT DEFAULT 'in_transit')""")
+    if db.one(conn, "SELECT COUNT(*) AS N FROM ZASN")["N"]:
+        return
+    today = date.today()
+    horizon = db.dats(today + timedelta(days=21))
+    lines = db.rows(conn, """
+        SELECT p.MATNR, p.EBELN, p.EBELP, e.EINDT,
+               (e.MENGE - IFNULL(e.WEMNG, 0)) AS QTY
+        FROM EKPO p JOIN EKET e ON e.EBELN=p.EBELN AND e.EBELP=p.EBELP
+        WHERE p.WERKS=? AND IFNULL(p.LOEKZ,'')='' AND IFNULL(p.ELIKZ,'')=''
+          AND (e.MENGE - IFNULL(e.WEMNG, 0)) > 0 AND e.EINDT <= ?
+        ORDER BY p.MATNR, e.EINDT""", (agent.PLANT, horizon))
+    seen, n = set(), 0
+    for line in lines:
+        if line["MATNR"] in seen:
+            continue
+        seen.add(line["MATNR"])
+        n += 1
+        # deterministic 1-3 day early arrival and carrier pick (no randomness)
+        key = sum(ord(c) for c in f"{line['EBELN']}{line['EBELP']}")
+        eta = db.dats(max(today, db.from_dats(line["EINDT"])
+                          - timedelta(days=1 + key % 3)))
+        conn.execute("INSERT INTO ZASN VALUES (?,?,?,?,?,?,?,?)", (
+            f"ASN{7000 + n}", line["EBELN"], line["EBELP"], line["MATNR"],
+            line["QTY"], eta, ASN_CARRIERS[key % len(ASN_CARRIERS)],
+            "in_transit"))
+    conn.commit()
+
+
+def _material_asns(conn, matnr: str) -> list[dict]:
+    _ensure_asns(conn)
+    out = []
+    for r in db.rows(conn, "SELECT * FROM ZASN WHERE MATNR=? AND "
+                           "STATUS='in_transit' ORDER BY ETA", (matnr,)):
+        ko = db.one(conn, "SELECT BEDAT, LIFNR FROM EKKO WHERE EBELN=?",
+                    (r["EBELN"],)) or {}
+        out.append({"asn_id": r["ASN_ID"], "ebeln": r["EBELN"], "qty": r["QTY"],
+                    "eta": r["ETA"], "carrier": r["CARRIER"],
+                    "status": r["STATUS"], "ordered": ko.get("BEDAT", ""),
+                    "supplier": agent.vendor_name(conn, ko["LIFNR"])
+                    if ko.get("LIFNR") else ""})
+    return out
+
+
+def _asn_coverage(asns: list[dict], shortage_date: str, depth: float) -> dict | None:
+    """First in-transit shipment that lands before the projected dip and is big
+    enough to cover it — meaning nobody needs to expedite anything."""
+    if not shortage_date or depth <= 0:
+        return None
+    for asn in asns:
+        if asn["eta"] <= shortage_date and asn["qty"] >= depth:
+            return asn
+    return None
+
+
 # ---------------------------------------------------------------- state
 
 @app.get("/api/bootstrap")
@@ -262,7 +328,8 @@ def _inventory(conn) -> dict:
             status = "excess"
         else:
             status = "healthy"
-        value = round(stock * agent.price_of(conn, matnr, plant), 2)
+        price = agent.price_of(conn, matnr, plant)
+        value = round(stock * price, 2)
         total_value += value
         summary[status] += 1
         info = cause_of.get(matnr)
@@ -286,8 +353,19 @@ def _inventory(conn) -> dict:
                     "risk_shortfall_days": shortfall_in,
                     "risk_buffer_days": buffer_in,
                     "lead_time": lead_time,
+                    "consumption_value": round(demand * price, 2),
                     "cause_id": info["cause_id"] if info else "",
                     "cause_status": info["status"] if info else ""})
+    _classify_abc(out)
+    for row in out:
+        asns = _material_asns(conn, row["matnr"])
+        shortage_date = (db.dats(db.from_dats(as_of) + timedelta(days=row["risk_shortfall_days"]))
+                         if as_of and row["risk_shortfall_days"] is not None else "")
+        depth = -(row["min_projected"] or 0)
+        cover = _asn_coverage(asns, shortage_date, depth)
+        row["asns"] = asns
+        row["asn_covered"] = bool(cover)
+        row["asn_cover"] = cover
     out.sort(key=lambda r: (INV_STATUSES.index(r["status"]),
                             r["cover_days"] if r["cover_days"] is not None else 1e9))
     lead_summary = _leadtime_summary(lead_times)
@@ -295,7 +373,33 @@ def _inventory(conn) -> dict:
     return {"rows": out, "summary": summary, "total": len(out),
             "total_value": round(total_value, 2), "as_of": as_of,
             "lead_times": lead_summary, "today": today,
+            "abc": _abc_summary(out),
             "decisions": _inventory_decisions(out, as_of)}
+
+
+def _classify_abc(rows: list[dict]) -> None:
+    """Pareto ABC by planned consumption value: the top ~80% of spend is A,
+    the next ~15% is B, the tail is C. A-class risk is what hurts most."""
+    total = sum(r["consumption_value"] for r in rows) or 1.0
+    running = 0.0
+    for r in sorted(rows, key=lambda x: -x["consumption_value"]):
+        running += r["consumption_value"]
+        r["abc"] = "A" if running <= .8 * total else \
+                   "B" if running <= .95 * total else "C"
+
+
+def _abc_summary(rows: list[dict]) -> dict:
+    out = {}
+    for cls in ("A", "B", "C"):
+        members = [r for r in rows if r.get("abc") == cls]
+        at_risk = [r for r in members if r["status"] != "healthy"]
+        out[cls] = {
+            "materials": len(members), "at_risk": len(at_risk),
+            "stock_value": round(sum(r["value"] for r in members), 2),
+            "value_at_risk": round(sum(r["value"] for r in at_risk), 2),
+            "consumption_value": round(sum(r["consumption_value"] for r in members), 2),
+        }
+    return out
 
 
 def _inventory_today(conn, rows: list[dict], summary: dict, total_value: float,
@@ -478,7 +582,7 @@ def _dashboard(conn) -> dict:
 
 
 def _models(conn) -> list[dict]:
-    """Per vehicle model: build rate, dealer order book, and how much of it the
+    """Per vehicle model: build rate, program order book, and how much of it the
     open component issues put at risk (traced through the pegging)."""
     at_risk: dict[str, float] = {}
     for key, e in _exposure(conn).items():
@@ -632,6 +736,7 @@ def _control_tower(conn, inventory_state: dict, supply_state: dict) -> dict:
                 po_lines[key] = max(0.0, (row["OPEN_QTY"] or 0)) * price
     pos_to_cancel = len({k[0] for k in po_lines})
     pos_cancel_value = round(sum(po_lines.values()), 2)
+    slow_dead = _slow_dead_stock(conn, inventory_state, supply_state)
 
     # sister-plant (depot) stock so the deep dive can show every network site
     depot_rows = []
@@ -649,6 +754,7 @@ def _control_tower(conn, inventory_state: dict, supply_state: dict) -> dict:
         "shortage_value": shortage_value,
         "excess_materials": len(excess_matnrs), "excess_value": excess_value,
         "pos_to_cancel": pos_to_cancel, "pos_cancel_value": pos_cancel_value,
+        "slow_dead": slow_dead,
         "depot_rows": depot_rows, "network_units": total_units,
         "sites": [
             {"werks": agent.PLANT, "name": "Chakan vehicle plant",
@@ -662,6 +768,120 @@ def _control_tower(conn, inventory_state: dict, supply_state: dict) -> dict:
     }
 
 
+SLOW_COVER_DAYS = 60      # stock beyond this many days of use is a slow mover
+RETURN_WINDOW_DAYS = 90   # recent enough receipts can still go back to the vendor
+LIQUIDATION_MIN_INR = 500_000   # below this, recovery rarely beats the effort
+
+
+def _disposition_core(conn, matnr: str, stock: float, demand: float,
+                      cover_days: float | None, safety: float,
+                      incoming: float, value: float) -> dict | None:
+    """Classify one stocked material as dead or slow-moving and pick its
+    disposition. Returns None when the material moves normally."""
+    if stock <= 0:
+        return None
+    dead = demand <= 0
+    slow = not dead and cover_days is not None and cover_days > SLOW_COVER_DAYS
+    if not dead and not slow:
+        return None
+    today = date.today()
+    price = (value or 0) / stock if stock else 0
+    tied = round(value, 2) if dead else round(max(0.0, stock - demand) * price, 2)
+    last = db.one(conn, "SELECT MAX(BUDAT) AS D FROM EKBE "
+                        "WHERE MATNR=? AND BEWTP='E'", (matnr,))
+    last_receipt = last["D"] if last and last["D"] else ""
+    age = (today - db.from_dats(last_receipt)).days if last_receipt else None
+    vendor = supply_planner.last_vendor(conn, matnr)
+    vendor_name = agent.vendor_name(conn, vendor) if vendor else ""
+    daily = demand / mrp_engine.HORIZON_DAYS if demand > 0 else 0
+    strategies: list[dict] = []
+    if dead and age is not None and age <= RETURN_WINDOW_DAYS and vendor:
+        rec_title = "Return to supplier"
+        rec_reason = (f"No consumption planned in the past or next 60 days, and the "
+                      f"last receipt from {vendor_name} landed only {age} days ago — "
+                      f"negotiate a return before restocking fees grow.")
+    elif dead and tied >= LIQUIDATION_MIN_INR:
+        rec_title = "Markdown / liquidation review"
+        rec_reason = (f"₹{tied:,.0f} is parked in an orphan SKU with no demand in "
+                      f"the past or next 60 days"
+                      + (f" and no receipt for {age} days" if age else "")
+                      + ". Recovering even part of it beats holding cost.")
+    elif dead:
+        rec_title = "Write-off review"
+        rec_reason = (f"An orphan SKU — no past or future demand — with only "
+                      f"₹{tied:,.0f} at stake; carrying and count costs likely "
+                      f"exceed any recovery.")
+    else:
+        # slow mover: the agent proposes optimisation plays instead of an exit
+        if safety and daily and safety > 28 * daily:
+            rec_title = "Right-size the safety buffer"
+            rec_reason = (f"Safety stock of {safety:,.0f} is {safety / daily:,.0f} "
+                          f"days of use — the buffer itself is manufacturing the "
+                          f"excess. Correct the master data before touching supply.")
+            strategies.append({"title": "Right-size the safety buffer",
+                               "note": f"Cut EISBE from {safety:,.0f} towards "
+                                       f"{28 * daily:,.0f} (≈4 weeks of use) and let "
+                                       f"MRP absorb the surplus."})
+        elif incoming > 0:
+            rec_title = "Pause replenishment"
+            rec_reason = (f"{cover_days:,.0f} days of cover on hand with "
+                          f"{incoming:,.0f} more inbound — defer or trim the open "
+                          f"supply before it deepens the pile.")
+        else:
+            rec_title = "Work the stock down"
+            rec_reason = (f"{cover_days:,.0f} days of cover against a "
+                          f"{SLOW_COVER_DAYS}-day norm and nothing inbound to stop — "
+                          f"burn it down with the plays below.")
+        if incoming > 0:
+            strategies.append({"title": "Defer or trim open supply",
+                               "note": f"{incoming:,.0f} units still inbound — push "
+                                       f"dates out or cancel lines the plan proves "
+                                       f"safe to drop."})
+        strategies.append({"title": "Switch to lot-for-lot ordering",
+                           "note": "Order to actual demand until cover normalises — "
+                                   "stops the pile growing while it burns down."})
+        strategies.append({"title": "Offer to the network first",
+                           "note": "Publish the surplus to sister plants so any "
+                                   "network demand consumes it before anyone buys."})
+        if vendor_name:
+            strategies.append({"title": "Move the buffer to consignment",
+                               "note": f"Ask {vendor_name} to hold stock on "
+                                       f"consignment / VMI — pay on consumption, "
+                                       f"not on arrival."})
+    return {"cls": "dead" if dead else "slow", "tied_value": tied,
+            "last_receipt": last_receipt, "age_days": age, "vendor": vendor_name,
+            "rec_title": rec_title, "rec_reason": rec_reason,
+            "strategies": strategies[:3]}
+
+
+def _slow_dead_stock(conn, inventory_state: dict, supply_state: dict) -> dict:
+    """Dead and slow-moving stock review: orphan SKUs with no past or future
+    demand, and slow movers with far more cover than the plan needs — each with
+    a disposition or a set of AI optimisation plays."""
+    in_liquidation = {r["matnr"] for r in supply_state.get("recs", [])
+                     if r["status"] == "open" and r["rtype"] == "reduce"}
+    items = []
+    for row in inventory_state.get("rows", []):
+        if row["matnr"] in in_liquidation:
+            continue
+        core = _disposition_core(conn, row["matnr"], row["stock"] or 0,
+                                 row["demand"] or 0, row["cover_days"],
+                                 row["safety"] or 0, row["incoming"] or 0,
+                                 row["value"] or 0)
+        if not core:
+            continue
+        items.append({
+            "matnr": row["matnr"], "name": row["name"], "meins": row["meins"],
+            "abc": row.get("abc"), "stock": row["stock"], "demand": row["demand"],
+            "cover_days": row["cover_days"], "value": row["value"], **core,
+        })
+    items.sort(key=lambda x: -x["tied_value"])
+    return {"items": items, "count": len(items),
+            "dead_count": sum(1 for x in items if x["cls"] == "dead"),
+            "slow_count": sum(1 for x in items if x["cls"] == "slow"),
+            "capital": round(sum(x["tied_value"] for x in items), 2)}
+
+
 def _materials(conn) -> list[dict]:
     return db.rows(conn, """
         SELECT m.MATNR, k.MAKTX, m.MTART, c.WERKS, c.DISMM, c.DISPO, c.BESKZ,
@@ -669,6 +889,186 @@ def _materials(conn) -> list[dict]:
         FROM MARA m JOIN MAKT k ON k.MATNR = m.MATNR
         JOIN MARC c ON c.MATNR = m.MATNR
         ORDER BY m.MTART DESC, m.MATNR""")
+
+
+# ---------------------------------------------------------------- daily digest
+
+@app.get("/api/digest")
+def daily_digest():
+    conn = conn_()
+    try:
+        return _digest(conn)
+    finally:
+        conn.close()
+
+
+def _inr(v: float) -> str:
+    """Indian short money format for prose: ₹9.1 Cr / ₹57.5 L / ₹4,300."""
+    v = v or 0
+    if abs(v) >= 1e7:
+        return f"₹{v / 1e7:,.1f} Cr"
+    if abs(v) >= 1e5:
+        return f"₹{v / 1e5:,.1f} L"
+    return f"₹{v:,.0f}"
+
+
+def _digest(conn) -> dict:
+    """The morning briefing: audience-specific stories written from the live
+    plan, each with the numbers, a narrative, and a chart."""
+    inv = _inventory(conn)
+    supply = supply_planner.state(conn)
+    control = _control_tower(conn, inv, supply)
+    k = _kpis(conn, inv)
+    cfg = agent.get_config(conn)
+    today_state = inv["today"]
+    abc = inv["abc"]
+    sd = control["slow_dead"]
+    rows = inv["rows"]
+    open_recs = [r for r in supply["recs"] if r["status"] == "open"]
+    buys = [r for r in open_recs if r["rtype"] == "buy"]
+    transfers = [r for r in open_recs if r["rtype"] == "transfer"]
+    reduces = [r for r in open_recs if r["rtype"] == "reduce"]
+    crit = [r for r in rows if r["status"] in ("critical", "below_safety")]
+    covered = [r for r in crit if r["asn_covered"]]
+    act = [r for r in crit if not r["asn_covered"]]
+    lt = inv["lead_times"]
+    _ensure_asns(conn)
+    asns = db.rows(conn, "SELECT * FROM ZASN WHERE STATUS='in_transit' ORDER BY ETA")
+    asn_units = sum(a["QTY"] or 0 for a in asns)
+    healthy = inv["summary"].get("healthy") or 0
+
+    def story(tag, headline, bullets, body, route, cta, chart=None):
+        return {"tag": tag, "headline": headline, "bullets": bullets,
+                "body": body, "route": route, "cta": cta, "chart": chart}
+
+    leader = [
+        story("Network health",
+              f"{healthy} of {inv['total']} materials are on plan — "
+              f"{_inr(control['shortage_value'])} of committed builds still recoverable",
+              [f"{today_state['health_pct']:.0f}% of the portfolio is healthy against the current build plan",
+               f"{k['p1_risks']} P1 production risks are in play; earliest projected shortage "
+               + (db.pretty(k["earliest_shortage"]) if k["earliest_shortage"] else "none in horizon"),
+               f"{len(covered)} of {len(crit)} projected dips are already covered by inbound shipments"],
+              "The agents reviewed every material against the 60-day plan overnight. "
+              f"{'Production exposure is concentrated in ' + ', '.join(r['name'] for r in act[:2]) + '.' if act else 'No uncovered production exposure remains.'} "
+              "Where goods are already in transit, no action has been raised — attention goes only where a decision is needed.",
+              "inventory", "Open the control tower",
+              {"type": "donut", "title": "Portfolio health",
+               "items": [{"label": "Healthy", "value": healthy, "tone": "ok"},
+                         {"label": "Needs attention", "value": inv["total"] - healthy - len(crit), "tone": "warn"},
+                         {"label": "Run-out risk", "value": len(crit), "tone": "danger"}]}),
+        story("Working capital",
+              f"{_inr((control['excess_value'] + sd['capital']))} can come back to the balance sheet",
+              [f"{_inr(control['excess_value'])} releasable from overstock without breaching any target",
+               f"{_inr(sd['capital'])} parked in {sd['count']} dead or slow-moving SKU(s)",
+               f"{control['pos_to_cancel']} purchase order(s) worth {_inr(control['pos_cancel_value'])} can still be recalled"],
+              "The Rebalance agent has a disposition for every idle position — supplier returns, "
+              "markdowns, write-off reviews, and safe cancellations, each pre-checked so no material "
+              "dips below its plan target.",
+              "rebalance", "Review the move plan",
+              {"type": "bars", "format": "money", "title": "Where the capital sits",
+               "items": [{"label": "Overstock", "value": control["excess_value"], "tone": ""},
+                         {"label": "Dead & slow stock", "value": sd["capital"], "tone": "danger"},
+                         {"label": "Cancellable POs", "value": control["pos_cancel_value"], "tone": ""}]}),
+        story("Governance",
+              f"{k['auto_executed']} action(s) handled on autopilot · {k['pending']} awaiting a named approver",
+              [f"Autopilot is {'ON — low-risk actions up to ' + _inr(cfg['max_auto_value_inr']) + ' run unattended' if cfg['auto_execute_enabled'] else 'OFF — every change waits for approval'}",
+               f"{today_state['open_actions']} governed action(s) in the approval queue",
+               "Every execution is verified against a fresh plan run and remains undoable"],
+              "Nothing the agents did overnight bypassed governance: autonomous actions stayed inside "
+              "the approved envelope, and everything else is queued with its named approver in the "
+              "Resolution Hub.",
+              "resolution", "Open the Resolution Hub", None),
+    ]
+
+    top_buys = sorted(buys, key=lambda r: -(r["value_inr"] or 0))[:4]
+    vendors_lt = sorted([r for r in lt["rows"] if r["on_time_rate"] is not None],
+                        key=lambda r: r["on_time_rate"])[:5]
+    buyer = [
+        story("Orders to place",
+              f"{len(buys)} purchase order(s) ready to release — {_inr(sum(r['value_inr'] or 0 for r in buys))} of coverage",
+              [f"{r['mat_name']}: {r['qty']:,.0f} {r['meins']} from {r['lifnr_name'] or 'preferred vendor'} by {db.pretty(r['order_by']) if r['order_by'] else 'today'}"
+               for r in top_buys[:3]] or ["No purchase orders are waiting — supply matches the plan"],
+              "Each draft already carries the reliability-ranked vendor, history-based lead time, and "
+              "MOQ-correct quantity. Release them from the material workbench or let a peer pick them "
+              "up in the hub.",
+              "material", "Draft & release POs",
+              {"type": "bars", "format": "money", "title": "Top buys by value",
+               "items": [{"label": r["mat_name"], "value": r["value_inr"] or 0} for r in top_buys]} if top_buys else None),
+        story("Supplier watch",
+              f"{lt['counts'].get('at_risk', 0)} supplier relationship(s) at risk · {lt['planning_gaps']} master-data gap(s)",
+              [f"{r['supplier']}: {r['on_time_rate']:.0f}% on time, ~{r['actual_days']:.0f}d actual vs {r['master_days']:.0f}d in SAP"
+               for r in vendors_lt[:3]] or ["All tracked suppliers are delivering inside tolerance"],
+              "Lead times are measured from goods receipts, not the master record. Where reality has "
+              "drifted, the agent recommends the correction — and its PO drafts already plan with the "
+              "real number.",
+              "inventory", "See the network map",
+              {"type": "bars", "format": "pct", "title": "On-time delivery rate",
+               "items": [{"label": r["supplier"], "value": round(r["on_time_rate"], 0),
+                          "tone": "danger" if r["on_time_rate"] < 75 else "warn" if r["on_time_rate"] < 90 else "ok"}
+                         for r in vendors_lt]} if vendors_lt else None),
+        story("Inbound today",
+              f"{len(asns)} shipment(s) in transit — {asn_units:,.0f} units on the road",
+              [f"{today_state['receipts_due_7d']} receipt(s) due in the next 7 days; {today_state['overdue_receipts']} overdue",
+               f"{len(covered)} in-transit shipment(s) fully cover a projected shortage — no expedite needed",
+               f"Next arrivals: " + ", ".join(f"{a['ASN_ID']} ({db.pretty(a['ETA'])})" for a in asns[:3]) if asns else "No active shipping notices"],
+              "Track the trucks, not the exceptions: where an ASN covers a dip the agent has already "
+              "stood down the alarm, so chasing is reserved for receipts that are genuinely late.",
+              "inventory", "Open run-out risk",
+              {"type": "bars", "format": "num", "title": "Units in transit by ETA",
+               "items": [{"label": f"{a['ASN_ID']} · {db.pretty(a['ETA'])}", "value": a["QTY"] or 0, "tone": "ok"}
+                         for a in asns[:5]]} if asns else None),
+    ]
+
+    worst = sorted(act, key=lambda r: (r["risk_shortfall_days"] if r["risk_shortfall_days"] is not None else 999))[:4]
+    planner = [
+        story("Shortage outlook",
+              (f"Attention: {len(act)} material(s) still run short without a decision"
+               if act else "No unresolved shortages inside the 60-day horizon"),
+              [f"{r['name']}: bottoms out at {r['min_projected']:,.0f} {r['meins']}"
+               + (f" in {r['risk_shortfall_days']} day(s)" if r["risk_shortfall_days"] is not None else "")
+               for r in worst[:3]] or [f"All {len(crit)} projected dips are covered by stock, supply, or in-transit ASNs"],
+              f"Of {len(crit)} projected dips, {len(covered)} are already covered by inbound shipments. "
+              "The rest have a prepared fix — a transfer where the network holds stock, a PO draft "
+              "where it doesn't — one approval away in the hub.",
+              "inventory", "Open run-out risk",
+              {"type": "bars", "format": "num", "title": "Deepest projected shortfall",
+               "items": [{"label": r["name"], "value": round(max(0, -(r["min_projected"] or 0))),
+                          "tone": "danger"} for r in worst]} if worst else None),
+        story("Coverage by ABC class",
+              " · ".join(f"{abc[c]['materials'] - abc[c]['at_risk']}/{abc[c]['materials']} class-{c} covered"
+                         for c in ("A", "B", "C")),
+              [f"Class {c}: {abc[c]['at_risk']} of {abc[c]['materials']} flagged — {_inr(abc[c]['value_at_risk'])} of stock at risk"
+               for c in ("A", "B", "C")],
+              "The Pareto view keeps effort where it pays: an A-class flag outweighs a shelf of C-class "
+              "noise. Use the ABC chips in the Projection explorer to focus the board the same way.",
+              "inventory", "Filter by ABC",
+              {"type": "stack", "title": "Covered vs flagged by class",
+               "items": [{"label": f"Class {c}", "ok": abc[c]["materials"] - abc[c]["at_risk"],
+                          "risk": abc[c]["at_risk"]} for c in ("A", "B", "C")]}),
+        story("Moves & dispositions",
+              f"{len(transfers)} transfer(s), {len(reduces)} liquidation(s), {sd['count']} disposition review(s) open",
+              [f"Internal transfers beat vendor lead time on {len(transfers)} material(s)" if transfers else "No transfers pending",
+               f"{_inr(sum(r['value_inr'] or 0 for r in reduces))} in safe cancellations queued" if reduces else "No cancellations queued",
+               f"Dead-stock dispositions: " + ", ".join(sorted({x['rec_title'] for x in sd['items']})) if sd["items"] else "No dead stock on the books"],
+              "Every move is pre-checked against demand, transit and safety stock; every disposition "
+              "names its exit route. Approve, edit, or hand to a peer.",
+              "rebalance", "Open the Rebalance agent",
+              {"type": "bars", "format": "money", "title": "Capital by lever",
+               "items": [{"label": "Liquidations", "value": sum(r["value_inr"] or 0 for r in reduces)},
+                         {"label": "Dead-stock review", "value": sd["capital"], "tone": "danger"},
+                         {"label": "Transfers (value protected)", "value": sum(r["value_inr"] or 0 for r in transfers), "tone": "ok"}]}),
+    ]
+
+    return {
+        "date": date.today().strftime("%A, %d %B %Y"),
+        "as_of": inv["as_of"], "generated": agent.now_ts(),
+        "audiences": {
+            "leader": {"label": "For Leadership", "stories": leader},
+            "buyer": {"label": "For Buyers", "stories": buyer},
+            "planner": {"label": "For Planners", "stories": planner},
+        },
+    }
 
 
 # ---------------------------------------------------------------- supply planner
@@ -1120,11 +1520,46 @@ def _demand_source(conn, element: dict, usage: list[dict]) -> tuple[str, list[di
     return "", []
 
 
-def _material_recommendations(conn, matnr: str, lead_time: dict | None) -> list[dict]:
+def _material_recommendations(conn, matnr: str, lead_time: dict | None,
+                              asn_cover: dict | None = None,
+                              stats: dict | None = None,
+                              safety: float = 0) -> list[dict]:
     """Unify the risk agent and supply planner into material-level AI actions."""
     recs: list[dict] = []
+    if asn_cover:
+        recs.append({
+            "source": "asn_monitor", "priority": "P3",
+            "title": "No expedite needed — inbound shipment covers the dip",
+            "reason": (f"{asn_cover['qty']:,.0f} units are already in transit on "
+                       f"{asn_cover['asn_id']} ({asn_cover['carrier']}, PO "
+                       f"{asn_cover['ebeln']}) and land {db.pretty(asn_cover['eta'])}, "
+                       f"before the projected shortage. Track the shipment instead "
+                       f"of raising new supply."),
+            "owner": "Material planner", "confidence": "HIGH",
+            "approval_required": False,
+        })
+    if stats:
+        core = _disposition_core(conn, matnr, stats["stock"],
+                                 stats["outbound_units"], stats["days_on_hand"],
+                                 safety, stats["inbound_units"],
+                                 stats["stock"] * agent.price_of(conn, matnr, agent.PLANT))
+        if core:
+            reason = core["rec_reason"]
+            if core["strategies"]:
+                reason += " Plays: " + " · ".join(s["title"] for s in core["strategies"]) + "."
+            recs.append({
+                "source": "dead_stock" if core["cls"] == "dead" else "slow_mover",
+                "priority": "P2" if core["cls"] == "dead" else "P3",
+                "title": core["rec_title"], "reason": reason,
+                "owner": "Inventory controller", "confidence": "HIGH",
+                "approval_required": False,
+            })
     for cause in agent.causes_state(conn):
         if matnr not in cause["materials"] or cause["status"] in ("verified", "rejected"):
+            continue
+        # an in-transit shipment already covers the dip — raising the same
+        # shortage again would contradict the agent's own coverage check
+        if asn_cover and cause.get("decision_queue", "protect_production") != "release_cash":
             continue
         action = cause.get("action")
         recs.append({
@@ -1139,6 +1574,8 @@ def _material_recommendations(conn, matnr: str, lead_time: dict | None) -> list[
     for rec in supply_planner.state(conn)["recs"]:
         if rec["matnr"] != matnr or rec["status"] != "open":
             continue
+        if asn_cover and rec["rtype"] in ("buy", "transfer"):
+            continue   # the shipment on the road makes new supply redundant
         verb = {"buy": "Buy", "transfer": "Transfer", "reduce": "Reduce"}[rec["rtype"]]
         recs.append({
             "source": "supply_planner", "priority": rec["priority"],
@@ -1167,7 +1604,10 @@ def _material_recommendations(conn, matnr: str, lead_time: dict | None) -> list[
             "approval_required": False,
         })
     order = {"P1": 0, "P2": 1, "P3": 2}
-    return sorted(recs, key=lambda r: order.get(r["priority"], 9))
+    # an in-transit shipment that covers the dip leads: it turns "act now"
+    # into "track the truck" and that context must frame everything below it
+    return sorted(recs, key=lambda r: (0 if r["source"] == "asn_monitor" else 1,
+                                       order.get(r["priority"], 9)))
 
 
 def _md04(conn, matnr: str, werks: str = "1000") -> dict:
@@ -1182,11 +1622,24 @@ def _md04(conn, matnr: str, werks: str = "1000") -> dict:
         row["DEMAND_SOURCE"] = source
         row["MODELS"] = models
     lead_time = _supplier_leadtime(conn, matnr, werks)
+    asns = _material_asns(conn, matnr)
+    first_short = next((r["DAT00"] for r in tb
+                        if r["DELKZ"] not in ("SH",) and (r["MNG02"] or 0) < 0), "")
+    if first_short:
+        # a dip dated before the MRP run can only start "now" — same clamp the
+        # control tower applies, so both views agree on ASN coverage
+        first_short = max(first_short, kp["DSDAT"] or first_short)
+    depth = -(kp["BERW1"] or 0)
+    asn_cover = _asn_coverage(asns, first_short, depth)
+    stats = _material_stats(conn, matnr, werks, tb)
     return {"header": kp, "maktx": agent.maktx(conn, matnr), "elements": tb,
             "used_in_models": usage, "lead_time": lead_time,
-            "recommendations": _material_recommendations(conn, matnr, lead_time),
+            "asns": asns, "asn_cover": asn_cover,
+            "recommendations": _material_recommendations(conn, matnr, lead_time,
+                                                         asn_cover, stats,
+                                                         kp["EISBE"] or 0),
             "available_horizons": [7, 30, 60],
-            "stats": _material_stats(conn, matnr, werks, tb)}
+            "stats": stats}
 
 
 def _material_stats(conn, matnr: str, werks: str, tb: list[dict]) -> dict:
@@ -1229,6 +1682,47 @@ def md04(matnr: str, werks: str = "1000"):
 
 # ---------------------------------------------------------------- data browser
 
+@app.get("/api/dataset")
+def dataset_overview():
+    """Live shape of the synthetic SAP dataset for the Dataset page."""
+    conn = conn_()
+    try:
+        tables = {}
+        for name in TABLES:
+            cols = conn.execute(f"PRAGMA table_info({name})").fetchall()
+            count = conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]
+            tables[name] = {"rows": count, "cols": len(cols)}
+        by_type = dict(conn.execute(
+            "SELECT MTART, COUNT(*) FROM MARA GROUP BY MTART").fetchall())
+        facts = {
+            "materials": sum(by_type.values()),
+            "vehicles": by_type.get("FERT", 0),
+            "aggregates": by_type.get("HALB", 0),
+            "purchased": by_type.get("ROH", 0),
+            "plants": conn.execute(
+                "SELECT COUNT(DISTINCT WERKS) FROM MARC").fetchone()[0],
+            "vendors": conn.execute("SELECT COUNT(*) FROM LFA1").fetchone()[0],
+            "customers": conn.execute("SELECT COUNT(*) FROM KNA1").fetchone()[0],
+            "bom_links": tables["STPO"]["rows"],
+            "receipts": conn.execute(
+                "SELECT COUNT(*) FROM EKBE WHERE BEWTP='E'").fetchone()[0],
+            "history_days": conn.execute(
+                "SELECT CAST(julianday('now') - julianday("
+                "substr(MIN(BUDAT),1,4)||'-'||substr(MIN(BUDAT),5,2)||'-'||"
+                "substr(MIN(BUDAT),7,2)) AS INTEGER) FROM EKBE").fetchone()[0],
+            "exceptions": conn.execute(
+                "SELECT COUNT(*) FROM MDTB WHERE AUSKZ='X'").fetchone()[0],
+            "stock_value": conn.execute(
+                "SELECT COALESCE(SUM(SALK3),0) FROM MBEW").fetchone()[0],
+        }
+        return {"tables": tables, "facts": facts,
+                "total_tables": len(tables),
+                "total_cols": sum(t["cols"] for t in tables.values()),
+                "total_rows": sum(t["rows"] for t in tables.values())}
+    finally:
+        conn.close()
+
+
 @app.get("/api/table/{name}")
 def table(name: str, limit: int = 200):
     if name.upper() not in TABLES:
@@ -1256,6 +1750,10 @@ def set_config(body: ConfigBody):
         updates = {}
         if body.auto_execute_enabled is not None:
             updates["auto_execute_enabled"] = "true" if body.auto_execute_enabled else "false"
+            # autopilot needs assisted governance; switching it off returns
+            # the pilot to strict approval-only mode
+            updates["governance_mode"] = ("assisted" if body.auto_execute_enabled
+                                          else "approval_only")
         if body.max_auto_value_inr is not None:
             updates["max_auto_value_inr"] = str(body.max_auto_value_inr)
         if body.auto_allowed_types is not None:
@@ -1275,33 +1773,186 @@ class ChatBody(BaseModel):
 
 @app.post("/api/chat")
 def chat(body: ChatBody):
-    """Tiny intent router so the chat panel is interactive between scans."""
+    """Intent router for the copilot drawer: live answers from the plan."""
     text = body.text.strip().lower()
     conn = conn_()
     try:
-        if text in ("scan", "rescan", "run", "run scan", "check", "check now"):
-            return {"reply": "On it - checking the whole supply plan now...",
-                    "trigger_scan": True}
-        if text.startswith("threshold"):
-            return {"reply": "This pilot is approval-only. A value threshold cannot "
-                             "authorize an SAP change; every action still needs its named approver."}
+        if text in ("scan", "rescan", "run", "run scan", "check", "check now",
+                    "review", "run review"):
+            return {"reply": "On it — reviewing every material against the "
+                             "current build plan now…", "trigger_scan": True}
         if text.startswith("explain"):
             cid = text.split()[-1].upper()
             c = agent.public_cause(conn, cid)
             if not c:
                 return {"reply": f"No cause {cid} on the board. Try 'explain RC01'."}
             return {"reply": f"{c['title']}\n\n{c['reasoning']}"}
-        if text in ("status", "state"):
+        if "autopilot" in text or "governance" in text or text.startswith("threshold"):
+            cfg = agent.get_config(conn)
+            autos = db.one(conn, "SELECT COUNT(*) AS N FROM ZACTION "
+                                 "WHERE STATUS='auto_executed'")["N"]
+            if cfg["auto_execute_enabled"]:
+                return {"reply": f"Autopilot is ON: I execute low-risk "
+                                 f"{', '.join(cfg['auto_allowed_types']) or 'no'} actions up to "
+                                 f"₹{cfg['max_auto_value_inr']:,.0f} on my own — {autos} so far. "
+                                 f"Everything else still waits for its named approver."}
+            return {"reply": "Autopilot is OFF — every change I propose waits for a "
+                             "named approver. You can enable it from the Autopilot "
+                             "panel in the Resolution Hub."}
+        if any(phrase in text for phrase in ("shortage", "stockout", "stock-out",
+                                             "stock out", "run out", "runs out",
+                                             "running out", "worried")):
+            inv = _inventory(conn)
+            crit = [r for r in inv["rows"] if r["status"] in ("critical", "below_safety")][:5]
+            if not crit:
+                return {"reply": "No materials are projected to run short inside the 60-day plan."}
+            covered = [r for r in crit if r["asn_covered"]]
+            act = [r for r in crit if not r["asn_covered"]]
+            lines = []
+            for r in crit:
+                if r["asn_covered"]:
+                    lines.append(f"• {r['name']} — dip is covered: {r['asn_cover']['qty']:,.0f} "
+                                 f"already in transit on {r['asn_cover']['asn_id']}, lands "
+                                 f"{db.pretty(r['asn_cover']['eta'])}. No action needed.")
+                else:
+                    lines.append(f"• {r['name']} — bottoms out at {r['min_projected']:,.0f} "
+                                 f"({r['cover_days'] if r['cover_days'] is not None else '∞'} days of cover)")
+            headline = (f"{len(covered)} of {len(crit)} projected dips are already covered "
+                        f"by inbound shipments — only {len(act)} need(s) a decision.\n"
+                        if covered else "The materials I'm most worried about:\n")
+            return {"reply": headline + "\n".join(lines) +
+                             "\nOpen one in the Material agent and I'll draft the fix.",
+                    "route": "material", "matnr": (act or crit)[0]["matnr"],
+                    "viz": {"type": "bars", "format": "num", "title": "Deepest projected shortfall (units)",
+                            "items": [{"label": r["name"], "value": round(max(0, -(r["min_projected"] or 0)), 0),
+                                       "tone": "ok" if r["asn_covered"] else "danger"}
+                                      for r in crit]}}
+        if "asn" in text or "transit" in text or "shipment" in text or "inbound" in text:
+            _ensure_asns(conn)
+            asns = db.rows(conn, "SELECT * FROM ZASN WHERE STATUS='in_transit' ORDER BY ETA LIMIT 8")
+            if not asns:
+                return {"reply": "No shipping notices are active right now."}
+            inv = _inventory(conn)
+            cover_of = {r["asn_cover"]["asn_id"]: r["name"] for r in inv["rows"]
+                        if r.get("asn_cover")}
+            lines = [f"• {a['ASN_ID']} · {agent.maktx(conn, a['MATNR'])} — "
+                     f"{a['QTY']:,.0f} units, ETA {db.pretty(a['ETA'])} via {a['CARRIER']}"
+                     + (" ✓ covers a projected shortage" if a["ASN_ID"] in cover_of else "")
+                     for a in asns]
+            return {"reply": f"{len(asns)} shipment(s) in transit:\n" + "\n".join(lines),
+                    "viz": {"type": "bars", "format": "num", "title": "Units in transit by ETA",
+                            "items": [{"label": f"{a['ASN_ID']} · {db.pretty(a['ETA'])}",
+                                       "value": round(a["QTY"], 0),
+                                       "tone": "ok" if a["ASN_ID"] in cover_of else ""}
+                                      for a in asns]}}
+        if "abc" in text or "class" in text or "pareto" in text:
+            inv = _inventory(conn)
+            abc = inv["abc"]
+            lines = [f"• Class {c}: {abc[c]['at_risk']} of {abc[c]['materials']} materials "
+                     f"flagged — ₹{abc[c]['value_at_risk']:,.0f} of stock value at risk"
+                     for c in ("A", "B", "C")]
+            worst = next((r for r in inv["rows"] if r.get("abc") == "A"
+                          and r["status"] != "healthy"), None)
+            return {"reply": "ABC risk view (by consumption value):\n" + "\n".join(lines) +
+                             (f"\nBiggest worry: {worst['name']} — A-class and {worst['status'].replace('_', ' ')}."
+                              if worst else "\nNo A-class material is at risk right now."),
+                    "route": "material" if worst else None,
+                    "matnr": worst["matnr"] if worst else None,
+                    "viz": {"type": "bars", "format": "money", "title": "Stock value at risk by class",
+                            "items": [{"label": f"Class {c} · {abc[c]['at_risk']}/{abc[c]['materials']} flagged",
+                                       "value": abc[c]["value_at_risk"],
+                                       "tone": "danger" if c == "A" and abc[c]["at_risk"] else ""}
+                                      for c in ("A", "B", "C")]}}
+        if any(k in text for k in ("dead", "slow", "aging", "obsolete", "inactive",
+                                   "write-off", "write off", "markdown")):
+            inv = _inventory(conn)
+            sd = _slow_dead_stock(conn, inv, supply_planner.state(conn))
+            if not sd["items"]:
+                return {"reply": "No dead or slow-moving stock right now — every SKU "
+                                 "with stock on hand has planned movement inside 60 days."}
+            lines = []
+            for x in sd["items"][:5]:
+                movement = ("no planned movement" if x["cls"] == "dead"
+                            else f"{x['cover_days']:,.0f} days of cover")
+                lines.append(f"• {x['name']} — {movement}, "
+                             f"₹{x['tied_value']:,.0f} tied up → {x['rec_title']}")
+            return {"reply": f"₹{sd['capital']:,.0f} is sitting in {sd['count']} "
+                             f"inactive position(s) ({sd['dead_count']} dead, "
+                             f"{sd['slow_count']} slow movers):\n" + "\n".join(lines) +
+                             "\nThe full review with dispositions is in the Rebalance agent.",
+                    "route": "rebalance",
+                    "viz": {"type": "bars", "format": "money", "title": "Capital tied in inactive SKUs",
+                            "items": [{"label": x["name"], "value": x["tied_value"],
+                                       "tone": "danger" if x["cls"] == "dead" else ""}
+                                      for x in sd["items"][:6]]}}
+        if "excess" in text or "overstock" in text or "idle" in text:
+            value, items = _avoidable_commitment(conn)
+            supply_planner.ensure_table(conn)
+            reduce_recs = [r for r in supply_planner.state(conn)["recs"]
+                           if r["status"] == "open" and r["rtype"] == "reduce"][:6]
+            return {"reply": f"I can free about ₹{value:,.0f} across {items} "
+                             f"overstocked position(s) without letting any material dip "
+                             f"below its target. The move plan is in the Rebalance agent.",
+                    "route": "rebalance",
+                    "viz": {"type": "bars", "format": "money", "title": "Cash trapped per position",
+                            "items": [{"label": r["mat_name"], "value": r["value_inr"]}
+                                      for r in reduce_recs]} if reduce_recs else None}
+        if text in ("status", "state", "how are we", "summary"):
             k = _kpis(conn)
             earliest = (db.from_dats(k["earliest_shortage"]).strftime("%d %b %Y")
                         if k["earliest_shortage"] else "no projected shortage")
             return {"reply": f"Right now: {k['p1_risks']} P1 production risks, "
-                             f"{k['vehicle_units_at_risk']:,.0f} distinct vehicle units exposed, "
-                             f"earliest shortage {earliest}, and {k['pending']} actions "
-                             f"waiting for approval. The pilot is approval-only."}
-        return {"reply": "Here's what I understand: 'scan' - check the plan | "
-                         "'status' - where things stand | 'explain RC01' - the full "
-                         "story behind an issue. Every proposed SAP change requires approval."}
+                             f"{k['vehicle_units_at_risk']:,.0f} vehicle units exposed, "
+                             f"earliest shortage {earliest}, {k['pending']} actions awaiting "
+                             f"approval, {k['auto_executed']} handled on autopilot."}
+        # material lookup: score query words against material numbers and names
+        stop = {"tell", "about", "what", "whats", "show", "give", "stock",
+                "material", "status", "the", "this", "have", "much", "many",
+                "how", "when", "will", "does"}
+        tokens = [t for t in "".join(c if c.isalnum() or c == "-" else " "
+                                     for c in text).split()
+                  if len(t) >= 4 and t not in stop]
+        best, best_score = None, 0
+        for m in db.rows(conn, """SELECT k.MATNR, k.MAKTX FROM MAKT k
+                                  JOIN MDKP d ON d.MATNR=k.MATNR"""):
+            name = m["MAKTX"].lower()
+            code = m["MATNR"].lower()
+            score = sum(2 if t == code else 1 for t in tokens
+                        if t in name or t in code)
+            if score > best_score:
+                best, best_score = m, score
+        if best:
+            row = _md04(conn, best["MATNR"])
+            stats = row["stats"]
+            rec = row["recommendations"][0] if row["recommendations"] else None
+            asn_note = ""
+            if row["asn_cover"]:
+                a = row["asn_cover"]
+                asn_note = (f"\nGood news: {a['qty']:,.0f} units are already in transit "
+                            f"({a['asn_id']}, ETA {db.pretty(a['eta'])}) — the projected "
+                            f"dip is covered, no action needed.")
+            elif row["asns"]:
+                a = row["asns"][0]
+                asn_note = (f"\nInbound: {a['qty']:,.0f} units on {a['asn_id']} "
+                            f"land {db.pretty(a['eta'])} via {a['carrier']}.")
+            points = [{"d": el["DAT00"], "b": round(el["MNG02"] or 0, 1)}
+                      for el in row["elements"] if el["DELKZ"] != "SH"]
+            return {"reply": f"{best['MAKTX']} ({best['MATNR']}): {stats['stock']:,.0f} on hand, "
+                             f"{stats['open_po_units']:,.0f} on order across "
+                             f"{stats['open_po_count']} PO(s), burning "
+                             f"{stats['avg_daily_consumption']:,.0f}/day."
+                             + asn_note
+                             + (f"\nMy call: {rec['title']} — {rec['reason'].splitlines()[0]}"
+                                if rec and not row["asn_cover"] else ""),
+                    "route": "material", "matnr": best["MATNR"],
+                    "viz": {"type": "spark", "title": "60-day projected balance",
+                            "points": points,
+                            "safety": row["header"]["EISBE"] or 0} if points else None}
+        return {"reply": "Ask me things like: 'status' — where we stand | 'shortages' — "
+                         "what runs out first | 'excess' — where cash is idle | 'abc' — "
+                         "risk by value class | 'asn' — what's already on a truck | a "
+                         "material name or code for its position | 'scan' — full plan "
+                         "review | 'autopilot' — what I'm allowed to do alone."}
     finally:
         conn.close()
 

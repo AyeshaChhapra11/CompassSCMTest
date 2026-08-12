@@ -3,8 +3,9 @@
 Sahyadri Motors (fictional, Mahindra-like): the Chakan plant (1000) assembles
 SUVs, pickups, LCVs, tractors and EVs from in-house aggregates (engines,
 gearboxes, axles, battery packs) plus Tier-1 bought-in components; Nashik
-(1100) is the sister plant / parts depot. Customers are dealer groups and
-fleet buyers on weekly dispatch schedules.
+(1100) is the sister plant / parts depot. Demand is the company's own weekly
+build program: head office commits weekly production targets per model,
+dispatched to the company's regional vehicle yards (stored as SD orders).
 
 Scenario tags on purchased materials:
   normal        JIT PO schedule lines, no exceptions
@@ -34,12 +35,14 @@ from .sap_schema import create_all
 
 SEED = 42
 
+# The company's own regional vehicle yards — where finished vehicles are
+# dispatched each week to meet the build program (no external dealers).
 CUSTOMERS = [
-    ("C001", "Deccan Motors Dealer Group", "Pune"),
-    ("C002", "Coromandel Auto Distributors", "Chennai"),
-    ("C003", "GreenWheel Fleet Mobility", "Bengaluru"),
-    ("C004", "Malwa Vehicles & Tractors", "Indore"),
-    ("C005", "Kaveri Agri Equipment", "Hosur"),
+    ("C001", "West Region Vehicle Yard", "Pune"),
+    ("C002", "South Region Vehicle Yard", "Chennai"),
+    ("C003", "EV Program Yard", "Bengaluru"),
+    ("C004", "Central Region Vehicle Yard", "Indore"),
+    ("C005", "Agri Division Yard", "Hosur"),
 ]
 VENDORS = [
     ("V001", "Deccan Castings & Forge", "Kolhapur"),
@@ -115,6 +118,16 @@ ROHS = {
     "RM-INV-DCDC":  ("DC-DC Converter 3kW", "V004", 9200, 14, "ST", "normal"),
     "RM-COOL-EVPK": ("Battery Coolant Loop Kit", "V004", 2400, 10, "ST", "normal"),
     "RM-WSHIELD":   ("Windshield, Laminated", "V003", 2800, 9, "ST", "normal"),
+}
+
+# Inactive SKUs left over from discontinued variants: stocked, priced, but in
+# no current BOM — zero planned movement. matnr: (description, vendor,
+# price INR, unit, stock on hand, last goods-receipt offset in days)
+DEAD_STOCK = {
+    "RM-HALOGEN-H4": ("Halogen Headlamp 12V H4", "V004", 380, "ST", 4200, -228),
+    "RM-CD-HEAD":    ("CD/Radio Head Unit 1-DIN", "V004", 5200, "ST", 640, -197),
+    "RM-CLUTCH-CBL": ("Clutch Cable, BS4 LCV", "V003", 310, "ST", 900, -152),
+    "RM-CHROME-GRL": ("Chrome Grille, Facelift-1", "V003", 1450, "ST", 380, -34),
 }
 
 BOMS: dict[str, list[tuple[str, float]]] = {
@@ -338,6 +351,40 @@ def main(db_path: str | None = None, today: date | None = None) -> None:
             mard(matnr, PLANT, stock)
         mbew(matnr, PLANT, price, stock)
 
+    # ---------------- dead / inactive SKUs ----------------
+    # stocked but unused by any live BOM; one closed historical PO each so the
+    # aging clock and the return-to-supplier path have a paper trail
+    for matnr, (desc, lifnr, price, meins, stock, budat_off) in DEAD_STOCK.items():
+        mara(matnr, "ROH", desc, meins)
+        marc(matnr, PLANT, BESKZ="F", PLIFZ=14, DISPO="M01", EISBE=0)
+        mard(matnr, PLANT, stock)
+        mbew(matnr, PLANT, price, stock)
+        ebeln = ids.next("ebeln_hist", 10)
+        bedat_off = budat_off - 14
+        db.insert(conn, "EKKO", {"EBELN": ebeln, "BUKRS": "1000", "BSTYP": "F",
+                                 "BSART": "NB", "LIFNR": lifnr, "RESWK": "",
+                                 "EKORG": "1000", "EKGRP": "001", "WAERS": "INR",
+                                 "BEDAT": d(bedat_off), "AEDAT": d(bedat_off),
+                                 "ERNAM": "MRP", "ZTERM": "N030", "STATU": "",
+                                 "FRGKE": "R"})
+        db.insert(conn, "EKPO", {"EBELN": ebeln, "EBELP": "00010",
+                                 "MATNR": matnr, "WERKS": PLANT, "LGORT": LGORT,
+                                 "MENGE": stock, "MEINS": meins, "NETPR": price,
+                                 "PEINH": 1, "NETWR": round(stock * price, 2),
+                                 "ELIKZ": "X", "LOEKZ": "", "PSTYP": "0",
+                                 "KNTTP": "", "MATKL": "RO", "PLIFZ": 14})
+        db.insert(conn, "EKET", {"EBELN": ebeln, "EBELP": "00010",
+                                 "ETENR": "0001", "EINDT": d(budat_off),
+                                 "SLFDT": d(budat_off), "MENGE": stock,
+                                 "WEMNG": stock, "BANFN": "", "BNFPO": ""})
+        db.insert(conn, "EKBE", {"EBELN": ebeln, "EBELP": "00010", "ZEKKN": "00",
+                                 "VGABE": "1", "GJAHR": str(today.year),
+                                 "BELNR": f"50000{ebeln[-4:]}", "BUZEI": "0001",
+                                 "BEWTP": "E", "BWART": "101",
+                                 "BUDAT": d(budat_off), "MENGE": stock,
+                                 "DMBTR": round(stock * price, 2), "SHKZG": "S",
+                                 "MATNR": matnr, "WERKS": PLANT})
+
     # ---------------- BOMs (MAST/STKO/STPO) ----------------
     for parent, comps in BOMS.items():
         stlnr = ids.next("stlnr", 8)
@@ -363,7 +410,7 @@ def main(db_path: str | None = None, today: date | None = None) -> None:
                                  "VKORG": "1000", "VTWEG": "10", "SPART": "10",
                                  "KUNNR": kunnr, "NETWR": netwr, "WAERK": "INR",
                                  "VDATU": d(delivery_offsets[0]),
-                                 "BSTNK": f"DLR-2026-{vbeln[-4:]}", "AUDAT": d(-20),
+                                 "BSTNK": f"PRG-2026-{vbeln[-4:]}", "AUDAT": d(-20),
                                  "ERNAM": "EDI"})
         db.insert(conn, "VBAP", {"VBELN": vbeln, "POSNR": "000010", "MATNR": matnr,
                                  "WERKS": PLANT, "KWMENG": kwmeng, "VRKME": "ST",
@@ -378,8 +425,9 @@ def main(db_path: str | None = None, today: date | None = None) -> None:
                                      "LIFSP": "", "WADAT": d(off - 1)})
         fg_sales[matnr] = {"vbeln": vbeln, "posnr": "000010"}
 
-    # a cancelled fleet order (rejection reason 52) — the surplus CNG-kit PO in
-    # the demand_drop scenario was bought for this order before it was pulled
+    # a scrapped program increase (rejection reason 52) — the surplus CNG-kit
+    # PO in the demand_drop scenario was bought for this planned CNG build
+    # bump before head office cancelled it
     vbeln = ids.next("vbeln", 10)
     c_qty = FGS["VH-LCV-C4"][2] * 3
     c_netpr = FGS["VH-LCV-C4"][3]
@@ -387,7 +435,7 @@ def main(db_path: str | None = None, today: date | None = None) -> None:
                              "VKORG": "1000", "VTWEG": "10", "SPART": "10",
                              "KUNNR": "C004", "NETWR": round(c_qty * c_netpr, 2),
                              "WAERK": "INR", "VDATU": d(34),
-                             "BSTNK": f"MLW-CNG-{vbeln[-4:]}", "AUDAT": d(-16),
+                             "BSTNK": f"PRG-CNG-{vbeln[-4:]}", "AUDAT": d(-16),
                              "ERNAM": "EDI"})
     db.insert(conn, "VBAP", {"VBELN": vbeln, "POSNR": "000010",
                              "MATNR": "VH-LCV-C4", "WERKS": PLANT,
