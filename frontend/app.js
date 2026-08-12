@@ -25,6 +25,7 @@ const app = {
   dataset: null,
   supplier: null,
   sdTab: "radar",
+  sdView: "list",
   selectedCase: "",
 };
 
@@ -1049,9 +1050,14 @@ function renderSupplierDesk() {
   $("#sd-open-note").textContent = `${st.kpis.p1} P1 · ${st.kpis.review_fields} field${st.kpis.review_fields === 1 ? "" : "s"} need your review`;
   $("#sd-outbox-count").textContent = st.outbox.length;
   $$("[data-sd-tab]").forEach((b) => b.classList.toggle("active", b.dataset.sdTab === app.sdTab));
-  $("#sd-radar").hidden = app.sdTab !== "radar";
+  const studioCase = app.sdView === "studio" ? sdSelectedCase() : null;
+  const inStudio = app.sdTab === "radar" && studioCase?.ctype === "create_po";
+  if (!inStudio) app.sdView = "list";
+  $("#sd-radar").hidden = app.sdTab !== "radar" || inStudio;
+  $("#sd-studio").hidden = !inStudio;
   $("#sd-outbox").hidden = app.sdTab !== "outbox";
   if (app.sdTab === "outbox") { renderSdOutbox(); return; }
+  if (inStudio) { renderSdStudio(studioCase); return; }
   const cases = [...st.cases].sort((a, b) => sdSevRank[a.severity] - sdSevRank[b.severity]);
   if (!cases.some((c) => c.case_id === app.selectedCase)) app.selectedCase = cases[0]?.case_id || "";
   $("#sd-case-list").innerHTML = cases.length ? cases.map((c) => `
@@ -1062,7 +1068,12 @@ function renderSupplierDesk() {
       <span class="opp-meta">${escapeHtml(c.severity)} · ${sdTypeLabel[c.ctype]}${c.review_count ? ` · <b class="sd-review-mark">${c.review_count} need${c.review_count === 1 ? "s" : ""} your review</b>` : " · ready to dispatch"}</span></span>
       <span class="opp-value"><strong>${c.ctype === "scorecard" ? escapeHtml(c.draft.grade?.value || "—") : fmtMoney(c.draft.total_value ?? c.evidence.total_value ?? c.draft.claim_amount?.value ?? 0)}</strong><small>${c.ctype === "scorecard" ? "proposed grade" : "at stake"}</small></span>
     </button>`).join("") : `<div class="empty-state">Nothing detected — run a scan to sweep the supplier network.</div>`;
-  $$("[data-case-id]", $("#sd-case-list")).forEach((b) => b.addEventListener("click", () => { app.selectedCase = b.dataset.caseId; renderSupplierDesk(); }));
+  $$("[data-case-id]", $("#sd-case-list")).forEach((b) => b.addEventListener("click", () => {
+    app.selectedCase = b.dataset.caseId;
+    const chosen = sdSelectedCase();
+    app.sdView = chosen?.ctype === "create_po" ? "studio" : "list";
+    renderSupplierDesk();
+  }));
   renderSdCasePanel(sdSelectedCase());
 }
 
@@ -1158,6 +1169,207 @@ function renderSdCasePanel(c) {
   });
 }
 
+// ---- PO Studio: the one-pager-studio wizard for purchase orders ----
+
+const sdTermsLabel = { N030: "Net 30 days", N045: "Net 45 days" };
+const SD_QUICK_ADDS = [
+  "Mark urgent — line-down risk",
+  "Ask for order confirmation within 24h",
+  "Add delivery instructions for Gate 4",
+  "Request price revalidation vs contract",
+];
+
+function sdInitials(name) {
+  return (name || "??").split(/\s+/).slice(0, 2).map((w) => w[0]).join("").toUpperCase();
+}
+
+function sdStepChip(state) {
+  if (state === "review") return `<span class="sd-chip amber">Needs review</span>`;
+  if (state === "ready") return `<span class="sd-chip green">Ready</span>`;
+  if (state === "added") return `<span class="sd-chip green">Added</span>`;
+  if (state === "optional") return `<span class="sd-chip gray">Optional</span>`;
+  return `<span class="sd-chip green">${escapeHtml(state)}</span>`;
+}
+
+function renderSdStudio(c) {
+  const host = $("#sd-studio");
+  const d = c.draft;
+  const ev = c.evidence;
+  const vh = ev.vendor_history;
+  const reviewLeft = sdCountReview(d);
+  const linesReview = sdCountReview(d.lines);
+  const vendorReview = sdCountReview(d.vendor);
+  const others = (app.supplier.cases || []).filter((x) => x.ctype === "create_po" && x.case_id !== c.case_id);
+  const latestArrival = d.lines.reduce((max, l) => (l.eindt > max ? l.eindt : max), d.lines[0].eindt);
+  const createLabel = `★ Create purchase order`;
+  const canCreate = reviewLeft === 0;
+  c._note = c._note || "";
+
+  host.innerHTML = `
+  <div class="sd-studio-top section-card">
+    <button class="text-button" id="sd-back">‹ Back to situations</button>
+    <div class="sd-studio-title"><strong>Draft purchase order</strong><p>${escapeHtml(c.lifnr_name)} · the agent gathered every field from the live plan — confirm the amber ones and create.</p></div>
+    <div class="sd-studio-meta">${d.lines.length} line${d.lines.length === 1 ? "" : "s"} · ${fmtMoney(d.total_value)}${reviewLeft ? ` · <b class="sd-review-mark">${reviewLeft} need${reviewLeft === 1 ? "s" : ""} review</b>` : " · ready"}</div>
+    <button class="primary-button" id="sd-create-top" ${canCreate ? "" : "disabled"}>✓ Create purchase order</button>
+  </div>
+  <div class="sd-studio-grid">
+    <div class="sd-steps">
+
+      <section class="sd-step">
+        <header class="sd-step-head"><span class="sd-step-num">1</span><div><h3>Supplier</h3><p>Who is this order going to?</p></div>${vendorReview ? sdStepChip("review") : sdStepChip("Selected")}</header>
+        <div class="sd-step-body">
+          <div class="sd-partner">
+            <span class="sd-avatar">${escapeHtml(sdInitials(c.lifnr_name))}</span>
+            <div><strong>${escapeHtml(c.lifnr_name)}</strong><p>${escapeHtml(c.lifnr)}${vh ? ` · <b>${Math.round(vh.otd * 100)}% on-time</b> · ~${vh.median_days} day actual lead time · ${vh.n} receipts` : " · no receipt history yet"}</p></div>
+            ${others.length ? `<button class="sd-link" id="sd-change-supplier">Change</button>` : ""}
+          </div>
+          ${vendorReview ? sdField("Vendor", d.vendor, "vendor", `${c.lifnr_name} · ${d.vendor.value}`) : ""}
+        </div>
+      </section>
+
+      <section class="sd-step">
+        <header class="sd-step-head"><span class="sd-step-num">2</span><div><h3>Why this order</h3><p>What the agent checked before drafting.</p></div>${sdStepChip("Detected")}</header>
+        <div class="sd-step-body">
+          <ul class="sd-agent-steps">
+            <li>Read the 60-day plan for ${ev.situations.length} material${ev.situations.length === 1 ? "" : "s"} at Chakan…</li>
+            <li>Checked sister-plant stock — no transfer covers this gap…</li>
+            <li>Picked the vendor by delivery reliability, not recency…</li>
+            <li>Sized each line to restore the plan target…</li>
+          </ul>
+          <div class="sd-situations">${ev.situations.map((s) => `<div class="sd-situation"><strong>${escapeHtml(s.mat_name)}</strong><p>Bottoms out at <b>${nf.format(s.min_bal)}</b> against a target of ${nf.format(s.target)}</p><span>Need by ${fmtDate(s.need_by)}</span></div>`).join("")}</div>
+        </div>
+      </section>
+
+      <section class="sd-step">
+        <header class="sd-step-head"><span class="sd-step-num">3</span><div><h3>Order lines</h3><p>Quantities the agent drafted from the shortfall.</p></div>${linesReview ? sdStepChip("review") : sdStepChip("ready")}</header>
+        <div class="sd-step-body">
+          ${d.lines.map((l, i) => `<div class="sd-line"><div class="sd-line-head"><strong>${escapeHtml(l.mat_name)}</strong><span>${escapeHtml(l.matnr)} · ${fmtMoney(l.unit_price)}/unit · arrives ${fmtDate(l.eindt)} · ${fmtMoney(l.value_inr)}</span></div>${sdField("Quantity", l.qty, `lines[${i}].qty`)}</div>`).join("")}
+        </div>
+      </section>
+
+      <section class="sd-step">
+        <header class="sd-step-head"><span class="sd-step-num">4</span><div><h3>Delivery &amp; terms</h3><p>Prefilled from the purchasing master data.</p></div>${sdStepChip("Prefilled")}</header>
+        <div class="sd-step-body">
+          ${sdField("Payment terms", d.payment_terms, "payment_terms", sdTermsLabel[d.payment_terms.value] || "")}
+          <div class="draft-field"><small>Ship to</small><strong>Chakan vehicle plant · 1000 · Gate 4, MIDC Phase II</strong></div>
+          <div class="draft-field"><small>Latest arrival</small><strong>${fmtDate(latestArrival)}</strong></div>
+        </div>
+      </section>
+
+      <section class="sd-step">
+        <header class="sd-step-head"><span class="sd-step-num">5</span><div><h3>Customization</h3><p>Anything this order should say to the supplier?</p></div>${c._note ? sdStepChip("added") : sdStepChip("optional")}</header>
+        <div class="sd-step-body">
+          <textarea class="sd-note" id="sd-custom-note" placeholder="e.g. Mark urgent — feeds the Trekker TRX line">${escapeHtml(c._note)}</textarea>
+          <div class="sd-quick"><small>QUICK ADD</small>${SD_QUICK_ADDS.map((q, i) => `<button class="sd-quick-chip" data-quick="${i}">${escapeHtml(q)}</button>`).join("")}</div>
+        </div>
+      </section>
+    </div>
+
+    <aside class="sd-rail">
+      <div class="sd-rail-card">
+        <header><strong>PO configuration</strong><span>${escapeHtml(c.case_id)}</span></header>
+        <div class="sd-rail-row"><small>Supplier</small><div><strong>${escapeHtml(c.lifnr_name)}</strong><p>${escapeHtml(c.lifnr)}${vh ? ` · ${Math.round(vh.otd * 100)}% on-time` : ""}</p></div></div>
+        <div class="sd-rail-row"><small>Lines</small><div><strong>${d.lines.length} material${d.lines.length === 1 ? "" : "s"}</strong><p>${d.lines.map((l) => escapeHtml(l.mat_name)).join(" · ")}</p></div></div>
+        <div class="sd-rail-row"><small>Order value</small><div><strong>${fmtMoney(d.total_value)}</strong><p>at moving-average price</p></div></div>
+        <div class="sd-rail-row"><small>Terms</small><div><strong>${escapeHtml(sdTermsLabel[d.payment_terms.value] || d.payment_terms.value)}</strong><p>FOR · Chakan vehicle plant</p></div></div>
+        <div class="sd-rail-row"><small>Arrives by</small><div><strong>${fmtDate(latestArrival)}</strong><p>from real lead-time evidence</p></div></div>
+        <div class="sd-rail-row"><small>Review</small><div><strong class="${reviewLeft ? "sd-review-mark" : "sd-ok-mark"}">${reviewLeft ? `${reviewLeft} field${reviewLeft === 1 ? "" : "s"} need${reviewLeft === 1 ? "s" : ""} your review` : "All fields confirmed"}</strong><p>${reviewLeft ? "confirm the amber fields to unlock" : "ready to create"}</p></div></div>
+        <div class="sd-rail-row"><small>Output</small><div><strong>PO document · A4</strong><p>plus simulated ERP write</p></div></div>
+        <div class="sd-rail-src"><b>Source:</b> live SAP tables — plan from the MRP run, prices from MBEW, lead times from goods-receipt history · written via BAPI_PO_CREATE1 (simulated) · verified against a fresh plan run.</div>
+      </div>
+      <button class="primary-button sd-create-btn" id="sd-create" ${canCreate ? "" : "disabled"}>${createLabel}</button>
+      <p class="sd-rail-note">Creates in ~2 seconds · logged under your name · undoable from the outbox</p>
+      <button class="outline-button sd-preview-btn" id="sd-preview">Preview PO draft</button>
+    </aside>
+  </div>`;
+
+  $$("[data-field-path]", host).forEach((row) => {
+    const btn = $(".confirm-btn", row);
+    if (!btn) return;
+    btn.addEventListener("click", () => {
+      const f = sdResolvePath(c.draft, row.dataset.fieldPath);
+      const input = $("input", row);
+      let value = input.value;
+      if (input.type === "date") value = value.replaceAll("-", "");
+      else if (input.type === "number") value = Number(value) || f.value;
+      f.value = value;
+      f.confirmed = true;
+      c.review_count = sdCountReview(c.draft);
+      renderSdStudio(c);
+    });
+  });
+  on("#sd-back", "click", () => { app.sdView = "list"; renderSupplierDesk(); });
+  on("#sd-change-supplier", "click", () => { app.selectedCase = others[0].case_id; renderSdStudio(others[0]); });
+  on("#sd-custom-note", "input", (e) => { c._note = e.target.value; });
+  $$("[data-quick]", host).forEach((b) => b.addEventListener("click", () => {
+    const text = SD_QUICK_ADDS[Number(b.dataset.quick)];
+    c._note = c._note ? `${c._note}\n${text}` : text;
+    $("#sd-custom-note").value = c._note;
+  }));
+  on("#sd-preview", "click", () => sdOpenPoDoc(c));
+  const create = async () => {
+    const buttons = [$("#sd-create"), $("#sd-create-top")].filter(Boolean);
+    buttons.forEach((b) => { b.disabled = true; b.textContent = "Creating…"; });
+    try {
+      c.draft.buyer_note = c._note || "";
+      const res = await request(`/api/supplier-desk/cases/${c.case_id}/approve`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ actor: "Aarav Patel", draft: c.draft }),
+      });
+      app.supplier = res;
+      app.sdView = "list";
+      const sent = res.outbox.find((x) => x.case_id === c.case_id);
+      toast(`${res.result.docs.join(", ")} created and verified against a fresh plan run.`, "Purchase order created");
+      renderSupplierDesk();
+      if (sent) sdOpenPoDoc(sent);
+    } catch (error) {
+      toast(error.message, "Not created");
+      renderSdStudio(c);
+    }
+  };
+  on("#sd-create", "click", create);
+  on("#sd-create-top", "click", create);
+}
+
+function sdPoDocument(c) {
+  const d = c.draft;
+  const created = c.status === "approved" || c.status === "undone";
+  const poNo = created && c.doc ? c.doc : "DRAFT · number assigned on create";
+  const today = new Date();
+  const docDate = new Intl.DateTimeFormat("en-IN", { day: "2-digit", month: "short", year: "numeric" }).format(today);
+  const total = d.lines.reduce((s, l) => s + (Number(l.qty.value) || 0) * l.unit_price, 0);
+  const note = d.buyer_note || c._note || "";
+  const rows = d.lines.map((l, i) => `<tr><td>${i + 1}0</td><td><b>${escapeHtml(l.matnr)}</b><br>${escapeHtml(l.mat_name)}</td><td class="num">${nf.format(Number(l.qty.value) || 0)}</td><td>${escapeHtml(l.meins || "ST")}</td><td class="num">${nf.format(l.unit_price)}</td><td>${fmtDate(l.eindt)}</td><td class="num">${nf.format((Number(l.qty.value) || 0) * l.unit_price)}</td></tr>`).join("");
+  return `<div class="po-sheet">
+    <div class="po-head">
+      <div class="po-brand"><span class="po-mark">C</span><div><strong>Compass Motors Ltd</strong><p>Chakan vehicle plant · Plot 12, MIDC Phase II<br>Chakan, Pune 410501, Maharashtra, India<br>GSTIN 27AACCM0000A1Z5 · EKORG 1000</p></div></div>
+      <div class="po-title"><h4>Purchase order</h4><strong>${escapeHtml(poNo)}</strong><p>Document date ${docDate} · Currency INR</p>${created ? `<span class="po-stamp${c.status === "undone" ? " undone" : ""}">${c.status === "undone" ? "UNDONE" : "RELEASED"}</span>` : `<span class="po-stamp draft">DRAFT</span>`}</p></div>
+    </div>
+    <div class="po-parties">
+      <div><small>Supplier</small><strong>${escapeHtml(c.lifnr_name)}</strong><p>Vendor code ${escapeHtml(c.lifnr)} · account group KRED<br>Registered supplier · approved source</p></div>
+      <div><small>Ship to</small><strong>Chakan vehicle plant · 1000</strong><p>Inbound Gate 4, MIDC Phase II, Chakan<br>Storage location 0001 · MRP controller M01</p></div>
+    </div>
+    <table class="po-table"><thead><tr><th>Item</th><th>Material</th><th class="num">Qty</th><th>UoM</th><th class="num">Unit price (₹)</th><th>Delivery</th><th class="num">Value (₹)</th></tr></thead>
+    <tbody>${rows}</tbody>
+    <tfoot><tr><td colspan="6">Total order value</td><td class="num"><b>₹${nf.format(total)}</b></td></tr></tfoot></table>
+    <div class="po-terms">
+      <div><small>Payment terms</small><strong>${escapeHtml(sdTermsLabel[d.payment_terms.value] || d.payment_terms.value)}</strong></div>
+      <div><small>Delivery terms</small><strong>FOR · Chakan vehicle plant</strong></div>
+      <div><small>Confirmation</small><strong>Order acknowledgement within 24h</strong></div>
+    </div>
+    ${note ? `<div class="po-note"><small>Notes to supplier</small><p>${escapeHtml(note).replaceAll("\n", "<br>")}</p></div>` : ""}
+    <div class="po-foot">Drafted by Compass Supplier Desk from the live 60-day plan · ${created ? `Approved by ${escapeHtml(c.actor || "Aarav Patel")} (Material planner)` : "Awaiting approval — nothing is sent until a named buyer approves"} · Simulated document, demo dataset</div>
+  </div>`;
+}
+
+function sdOpenPoDoc(c) {
+  const dialog = $("#action-dialog");
+  $("#dialog-content").innerHTML = `<div class="dialog-body po-body"><span class="ai-badge">▤ Purchase order draft</span>${sdPoDocument(c)}</div>`;
+  dialog.classList.add("wide");
+  dialog.addEventListener("close", () => dialog.classList.remove("wide"), { once: true });
+  dialog.showModal();
+}
+
 function sdCountReview(node) {
   if (Array.isArray(node)) return node.reduce((s, v) => s + sdCountReview(v), 0);
   if (node && typeof node === "object") {
@@ -1204,6 +1416,7 @@ function renderSdOutbox() {
       </div>
       <div class="rec-actions">
         ${c.draft.rendered ? `<button class="outline-button" data-sd-view="${c.case_id}">View document</button>` : ""}
+        ${c.ctype === "create_po" ? `<button class="outline-button" data-sd-po="${c.case_id}">View PO draft</button>` : ""}
         ${c.ctype === "create_po" && c.status === "approved" ? `<button class="outline-button" data-sd-undo="${c.case_id}">Undo PO creation</button>` : ""}
       </div>
     </article>`).join("") : `<div class="empty-state">Nothing dispatched yet — approve a case and it lands here with its full paper trail.</div>`;
@@ -1211,6 +1424,10 @@ function renderSdOutbox() {
     const c = items.find((x) => x.case_id === b.dataset.sdView);
     $("#dialog-content").innerHTML = `<div class="dialog-body"><span class="ai-badge">${sdTypeLabel[c.ctype]}</span><h2>${escapeHtml(c.doc)}</h2><pre class="sd-doc">${escapeHtml(c.draft.rendered)}</pre></div>`;
     $("#action-dialog").showModal();
+  }));
+  $$("[data-sd-po]", host).forEach((b) => b.addEventListener("click", () => {
+    const c = items.find((x) => x.case_id === b.dataset.sdPo);
+    if (c) sdOpenPoDoc(c);
   }));
   $$("[data-sd-undo]", host).forEach((b) => b.addEventListener("click", async () => {
     try {
