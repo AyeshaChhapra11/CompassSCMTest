@@ -37,7 +37,7 @@ const routeMeta = {
   inventory: ["Agent 01 · Inventory Management", "Network control tower"],
   material: ["Agent 02 · Material Management", "Material workbench"],
   rebalance: ["Agent 03 · Rebalance Agent", "Network rebalancing"],
-  supplier: ["Agent 04 · Supplier Desk", "Outbound supplier actions"],
+  supplier: ["Agent 04 · Outreach Desk", "Outbound actions"],
   resolution: ["Shared workspace · Resolution Hub", "Resolution Hub"],
   digest: ["Workspace · Morning briefing", "Daily Digest"],
   dataset: ["Reference · Synthetic SAP dataset", "The data behind Compass"],
@@ -160,7 +160,7 @@ async function boot({ quiet = false } = {}) {
     app.selectedMaterial ||= chooseInitialMaterial();
     renderAll();
     startTicker();
-    // fill the Supplier Desk nav badge without blocking boot
+    // fill the Outreach Desk nav badge without blocking boot
     request("/api/supplier-desk/state").then((st) => { app.supplier = st; renderSupplierDesk(); }).catch(() => {});
     await loadMaterial(app.selectedMaterial, true);
     if (!quiet) toast("Live SAP plan and agent recommendations loaded.", "Compass");
@@ -1642,7 +1642,7 @@ function renderRecommendationPanel(rec) {
       app.selectedCase = res.case_id;
       app.sdView = "studio";
       gotoRoute("supplier");
-      toast("Draft opened in the Supplier Desk — every detail carried over from the recommendation.", "Compass");
+      toast("Draft opened in the Outreach Desk — every detail carried over from the recommendation.", "Compass");
     } catch (error) {
       toast(error.message, "Draft");
       btn.disabled = false;
@@ -1653,7 +1653,7 @@ function renderRecommendationPanel(rec) {
 }
 
 // ==========================================================================
-// Supplier Desk — outbound documents drafted by the agent, approved by you
+// Outreach Desk — outbound documents drafted by the agent, approved by you
 // ==========================================================================
 
 const sdSevRank = { P1: 0, P2: 1, P3: 2 };
@@ -1664,6 +1664,21 @@ const sdTypeLabel = {
 };
 const sdTypeIcon = { create_po: "▤", escalation: "⚑", quality_claim: "◈", scorecard: "★", rebalance_memo: "⇄" };
 
+// which Compass agent raised the situation — the Outreach Desk only drafts
+const sdSourceAgent = {
+  create_po: { name: "Inventory Management", icon: "⌁" },
+  escalation: { name: "Material Management", icon: "▦" },
+  quality_claim: { name: "Inventory Management", icon: "⌁" },
+  scorecard: { name: "Material Management", icon: "▦" },
+  rebalance_memo: { name: "Rebalance Agent", icon: "⇄" },
+};
+const AGENT_ICONS = { "Inventory Management": "⌁", "Material Management": "▦", "Rebalance Agent": "⇄" };
+
+function sdRaisedBy(c) {
+  const name = c.evidence?.raised_by || sdSourceAgent[c.ctype]?.name || "Inventory Management";
+  return { name, icon: AGENT_ICONS[name] || "⌁" };
+}
+
 async function loadSupplierDesk(scan = false) {
   try {
     app.supplier = scan
@@ -1671,9 +1686,9 @@ async function loadSupplierDesk(scan = false) {
       : await request("/api/supplier-desk/state");
     if (scan) {
       const n = app.supplier.kpis.open_cases;
-      toast(`${n} situation${n === 1 ? "" : "s"} detected across your supplier network.`, "Supplier Desk");
+      toast(`${n} situation${n === 1 ? "" : "s"} detected across your supplier network.`, "Outreach Desk");
     }
-  } catch (error) { toast(error.message, "Supplier Desk"); return; }
+  } catch (error) { toast(error.message, "Outreach Desk"); return; }
   renderSupplierDesk();
 }
 
@@ -1734,16 +1749,21 @@ function renderSupplierDesk() {
   $("#sd-outbox").hidden = app.sdTab !== "outbox";
   if (app.sdTab === "outbox") { renderSdOutbox(); return; }
   if (inStudio) { renderSdStudio(studioCase); return; }
-  const cases = [...st.cases].sort((a, b) => sdSevRank[a.severity] - sdSevRank[b.severity]);
+  const caseValue = (c) => c.draft.total_value ?? c.evidence.total_value ?? c.draft.claim_amount?.value ?? 0;
+  const cases = [...st.cases].sort((a, b) =>
+    sdSevRank[a.severity] - sdSevRank[b.severity] || caseValue(b) - caseValue(a));
   if (!cases.some((c) => c.case_id === app.selectedCase)) app.selectedCase = cases[0]?.case_id || "";
-  $("#sd-case-list").innerHTML = cases.length ? cases.map((c) => `
+  $("#sd-case-list").innerHTML = cases.length ? cases.map((c) => {
+    const src = sdRaisedBy(c);
+    return `
     <button class="opportunity-row ${c.case_id === app.selectedCase ? "active" : ""}" data-case-id="${c.case_id}">
       <span class="opp-icon">${sdTypeIcon[c.ctype] || "✉"}</span>
       <span><h4>${escapeHtml(c.lifnr_name || sdTypeLabel[c.ctype])}</h4>
       <p>${escapeHtml(c.title)}</p>
-      <span class="opp-meta">${escapeHtml(c.severity)} · ${sdTypeLabel[c.ctype]}${c.review_count ? ` · <b class="sd-review-mark">${c.review_count} need${c.review_count === 1 ? "s" : ""} your review</b>` : " · ready to dispatch"}</span></span>
-      <span class="opp-value"><strong>${c.ctype === "scorecard" ? escapeHtml(c.draft.grade?.value || "—") : fmtMoney(c.draft.total_value ?? c.evidence.total_value ?? c.draft.claim_amount?.value ?? 0)}</strong><small>${c.ctype === "scorecard" ? "proposed grade" : "at stake"}</small></span>
-    </button>`).join("") : `<div class="empty-state">Nothing detected — run a scan to sweep the supplier network.</div>`;
+      <span class="opp-meta"><b class="sd-src-chip">${src.icon} ${escapeHtml(src.name)}</b> · ${escapeHtml(c.severity)} · ${sdTypeLabel[c.ctype]}${c.review_count ? ` · <b class="sd-review-mark">${c.review_count} need${c.review_count === 1 ? "s" : ""} your review</b>` : " · ready to dispatch"}</span></span>
+      <span class="opp-value"><strong>${c.ctype === "scorecard" ? escapeHtml(c.draft.grade?.value || "—") : fmtMoney(caseValue(c))}</strong><small>${c.ctype === "scorecard" ? "proposed grade" : "at stake"}</small></span>
+    </button>`;
+  }).join("") : `<div class="empty-state">Nothing detected — run a scan to sweep the supplier network.</div>`;
   $$("[data-case-id]", $("#sd-case-list")).forEach((b) => b.addEventListener("click", () => {
     app.selectedCase = b.dataset.caseId;
     app.sdView = "list";
@@ -2012,7 +2032,6 @@ function renderSdStudio(c) {
     <button class="text-button" id="sd-back">‹ Back to situations</button>
     <div class="sd-studio-title"><strong>${escapeHtml(meta.title)}</strong><p>${escapeHtml(c.lifnr_name)} · the agent gathered every field from live SAP data — confirm the amber ones and generate.</p></div>
     <div class="sd-studio-meta">${sdTopValue(c)}${reviewLeft ? ` · <b class="sd-review-mark">${reviewLeft} need${reviewLeft === 1 ? "s" : ""} review</b>` : " · ready"}</div>
-    <button class="primary-button" id="sd-create-top" ${canGo ? "" : "disabled"}>✓ ${escapeHtml(meta.open)}</button>
   </div>
   <div class="sd-studio-grid">
     <div class="sd-steps">
@@ -2100,7 +2119,7 @@ function renderSdStudio(c) {
   on("#sd-preview", "click", () => sdOpenDoc(c));
   on("#sd-studio-reject", "click", () => openSdRejectDialog(c));
   const create = async () => {
-    const buttons = [$("#sd-create"), $("#sd-create-top")].filter(Boolean);
+    const buttons = [$("#sd-create")].filter(Boolean);
     buttons.forEach((b) => { b.disabled = true; b.textContent = "Working…"; });
     try {
       c.draft.buyer_note = c._note || "";
@@ -2121,7 +2140,6 @@ function renderSdStudio(c) {
     }
   };
   on("#sd-create", "click", create);
-  on("#sd-create-top", "click", create);
 }
 
 // ==========================================================================
@@ -2153,7 +2171,7 @@ function sdDocNote(c) {
 
 function sdDocFoot(c, awaiting) {
   const created = c.status === "approved" || c.status === "undone";
-  return `<div class="po-foot">Drafted by Compass Supplier Desk from live SAP data · ${created ? `Approved by ${escapeHtml(c.actor || "Aarav Patel")} (Material planner)` : awaiting} · Simulated document, demo dataset</div>`;
+  return `<div class="po-foot">Drafted by Compass Outreach Desk from live SAP data · ${created ? `Approved by ${escapeHtml(c.actor || "Aarav Patel")} (Material planner)` : awaiting} · Simulated document, demo dataset</div>`;
 }
 
 function sdDocument(c) {
@@ -2346,16 +2364,16 @@ function openSdRejectDialog(c) {
   $("#dialog-cancel").addEventListener("click", () => dialog.close());
   $("#dialog-confirm").addEventListener("click", async () => {
     const reason = $("#sd-reject-reason").value.trim();
-    if (!reason) { toast("A reason is required to reject.", "Supplier Desk"); return; }
+    if (!reason) { toast("A reason is required to reject.", "Outreach Desk"); return; }
     try {
       app.supplier = await request(`/api/supplier-desk/cases/${c.case_id}/reject`, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ actor: "Aarav Patel", reason }),
       });
       dialog.close();
-      toast("Case rejected — kept on the audit trail.", "Supplier Desk");
+      toast("Case rejected — kept on the audit trail.", "Outreach Desk");
       renderSupplierDesk();
-    } catch (error) { toast(error.message, "Supplier Desk"); }
+    } catch (error) { toast(error.message, "Outreach Desk"); }
   });
 }
 
@@ -2385,7 +2403,7 @@ function renderSdOutbox() {
       });
       toast("PO creation reversed from its before-image — the plan is re-verified.", "Undone");
       renderSupplierDesk();
-    } catch (error) { toast(error.message, "Supplier Desk"); }
+    } catch (error) { toast(error.message, "Outreach Desk"); }
   }));
 }
 
@@ -3149,7 +3167,7 @@ function bindEvents() {
       app.selectedCase = res.case_id;
       app.sdView = "studio";
       gotoRoute("supplier");
-      toast("Draft PO opened in the Supplier Desk — every field prefilled from the live plan.", "Compass");
+      toast("Draft PO opened in the Outreach Desk — every field prefilled from the live plan.", "Compass");
     } catch (error) {
       toast(error.message, "Draft PO");
     } finally {

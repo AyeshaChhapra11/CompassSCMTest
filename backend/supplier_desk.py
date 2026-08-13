@@ -398,7 +398,8 @@ def draft_po_case(conn, matnr: str, today: date | None = None) -> str:
             {"matnr": matnr, "mat_name": line["mat_name"],
              "min_bal": line["min_bal"], "target": target,
              "need_by": need_by}],
-            "vendor_history": line["stats"]}),
+            "vendor_history": line["stats"],
+            "raised_by": "Material Management"}),
         "DRAFT": json.dumps({
             "vendor": field(rec_lifnr, "high", reason),
             "vendor_options": options, "vendor_reason": reason,
@@ -464,6 +465,7 @@ def draft_rec_case(conn, rec_id: str, today: date | None = None) -> str:
         "SEVERITY": "P1" if days <= 7 else "P2",
         "EVIDENCE": json.dumps({
             "rec_id": rec_id, "matnr": matnr, "mat_name": mat_name,
+            "raised_by": "Rebalance Agent",
             "rtype": rec["RTYPE"], "from_werks": from_werks,
             "from_name": from_name, "to_name": "Chakan vehicle plant · 1000",
             "qty": rec["QTY"], "meins": rec["MEINS"] or "ST",
