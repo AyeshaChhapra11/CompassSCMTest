@@ -359,6 +359,12 @@ def _inventory(conn) -> dict:
         value = round(stock * price, 2)
         total_value += value
         summary[status] += 1
+        # what the buffer SHOULD be: the maintained setting when believable,
+        # else the planner's days-of-cover policy (same rule ZSPLAN plans with)
+        weekly = demand / (mrp_engine.HORIZON_DAYS / 7) if demand > 0 else 0
+        safety_stale = weekly > 0 and safety > 2.5 * weekly
+        safety_target = round(safety if safety > 0 and not safety_stale
+                              else supply_planner.DOC_DEM_DAYS * daily)
         info = cause_of.get(matnr)
         lead_time = _supplier_leadtime(conn, matnr, plant)
         if lead_time:
@@ -367,6 +373,7 @@ def _inventory(conn) -> dict:
                     "mtart": mara.get("MTART", ""),
                     "meins": kp["MEINS"] or mara.get("MEINS", ""),
                     "stock": stock, "blocked": blocked, "safety": kp["EISBE"] or 0,
+                    "safety_target": safety_target, "safety_stale": safety_stale,
                     "min_projected": kp["BERW1"], "incoming": round(incoming, 1),
                     "demand": round(demand, 1), "cover_days": cover, "value": value,
                     "status": status, "excs": excs,

@@ -532,7 +532,7 @@ const NETWORK_TABS = {
     }),
   },
   supply: {
-    head: () => `<tr><th>Site</th><th>Material</th><th>Supplier</th><th class="num">On hand</th><th class="num">Daily burn</th><th class="num">Days of cover</th><th class="num">Safety stock</th><th class="num">Inbound · 60d</th><th>60-day health</th><th>Hand off to</th></tr>`,
+    head: () => `<tr><th>Site</th><th>Material</th><th>Supplier</th><th class="num">On hand</th><th class="num">Daily burn</th><th class="num">Days of cover</th><th class="num">Safety · have / target</th><th class="num">Inbound · 60d</th><th>60-day health</th><th>Hand off to</th></tr>`,
     rows: () => networkRows().map((row) => {
       const daily = row.demand > 0 ? row.demand / 60 : 0;
       return `<tr>
@@ -542,7 +542,7 @@ const NETWORK_TABS = {
         <td class="num"><strong>${nf.format(row.stock)}</strong></td>
         <td class="num">${daily ? nf.format(Math.round(daily)) : "—"}</td>
         <td class="num"><strong class="${row.cover_days != null && row.cover_days < 7 ? "text-danger" : ""}">${row.cover_days == null ? "∞" : row.cover_days}</strong></td>
-        <td class="num">${nf.format(row.safety)}</td>
+        <td class="num" title="${row.safety_stale ? "The maintained setting looks inflated — the planner recommends the 7-day-cover level instead" : "Maintained safety stock (EISBE) / what the 7-day-cover policy recommends"}"><strong class="${(row.safety || 0) < (row.safety_target ?? 0) ? "text-amber" : row.safety_stale ? "text-amber" : ""}">${nf.format(row.safety)}</strong><span class="safety-target"> / ${nf.format(row.safety_target ?? row.safety)}</span></td>
         <td class="num">${nf.format(row.horizon_totals?.["60"]?.incoming ?? row.incoming)}</td>
         <td><div class="health-strip">${(row.buckets || []).map((b) => `<i class="health-block ${b.state}"></i>`).join("")}</div></td>
         ${agentCell(row)}
@@ -1204,7 +1204,7 @@ function renderPipeline(row, md) {
   }
 }
 
-function drawInventoryChart(row) {
+function drawInventoryChart(row, hoverIdx = null) {
   const canvas = $("#inventory-chart");
   if (!row || !canvas || !$("#material-overview").classList.contains("active")) return;
   const points = row.projection || [];
@@ -1267,6 +1267,50 @@ function drawInventoryChart(row) {
   ctx.fillStyle = "#929097"; ctx.textAlign = "center";
   labelIndexes.forEach((i) => ctx.fillText(fmtDate(points[i].d, true), x(i), h - 9));
   ctx.textAlign = "left";
+  if (hoverIdx != null && points[hoverIdx]) {
+    const hx = x(hoverIdx), hy = y(points[hoverIdx].b);
+    ctx.strokeStyle = "#5e5d62"; ctx.setLineDash([3, 3]); ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(hx, pad.t); ctx.lineTo(hx, h - pad.b); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = points[hoverIdx].b < 0 ? "#cf3d3d" : "#e85a30";
+    ctx.beginPath(); ctx.arc(hx, hy, 4.5, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.arc(hx, hy, 4.5, 0, Math.PI * 2); ctx.stroke();
+  }
+}
+
+function invChartHover(evt) {
+  const canvas = $("#inventory-chart");
+  const tip = $("#inv-chart-tip");
+  const row = selectedInventoryRow();
+  const points = row?.projection || [];
+  if (!canvas || !tip || !points.length) return;
+  const rect = canvas.getBoundingClientRect();
+  const padL = 46, padR = 18;
+  const frac = (evt.clientX - rect.left - padL) / Math.max(1, rect.width - padL - padR);
+  const idx = Math.max(0, Math.min(points.length - 1, Math.round(frac * (points.length - 1))));
+  const p = points[idx];
+  const dayEls = (app.materialDetail?.elements || []).filter(
+    (el) => el.DAT00 === p.d && !["WB", "SH"].includes(el.DELKZ));
+  const receipts = dayEls.reduce((sum, el) => sum + Math.max(0, el.MNG01 || 0), 0);
+  const consumption = dayEls.reduce((sum, el) => sum + Math.min(0, el.MNG01 || 0), 0);
+  tip.innerHTML = `<b>${fmtDate(p.d)}</b>
+    <span>Projected balance <i class="${p.b < 0 ? "neg" : ""}">${nf.format(p.b)} ${escapeHtml(row.meins)}</i></span>
+    ${receipts ? `<span>Planned receipts <i class="pos">+${nf.format(receipts)}</i></span>` : ""}
+    ${consumption ? `<span>Planned consumption <i>${nf.format(consumption)}</i></span>` : ""}
+    <span>Safety stock <i>${nf.format(row.safety || 0)}</i></span>
+    ${p.b < 0 ? `<span class="tip-note">Below zero — build lines starve here</span>`
+      : row.safety && p.b < row.safety ? `<span class="tip-note">Inside the safety buffer</span>` : ""}`;
+  const xpx = padL + (idx / Math.max(1, points.length - 1)) * (rect.width - padL - padR);
+  const flip = xpx > rect.width - 190;
+  tip.style.left = `${canvas.offsetLeft + xpx + (flip ? -12 : 12)}px`;
+  tip.style.transform = flip ? "translateX(-100%)" : "";
+  tip.style.top = `${canvas.offsetTop + 14}px`;
+  tip.hidden = false;
+  if (app._invHoverIdx !== idx) {
+    app._invHoverIdx = idx;
+    drawInventoryChart(row, idx);
+  }
 }
 
 function openRecs() {
@@ -2910,6 +2954,13 @@ function bindEvents() {
     if (rec) openActionDialog(rec.rec_id); else gotoRoute("resolution");
   });
   on("#oos-toggle", "change", () => drawInventoryChart(selectedInventoryRow()));
+  on("#inventory-chart", "mousemove", invChartHover);
+  on("#inventory-chart", "mouseleave", () => {
+    const tip = $("#inv-chart-tip");
+    if (tip) tip.hidden = true;
+    app._invHoverIdx = null;
+    drawInventoryChart(selectedInventoryRow());
+  });
   $$('[data-rebalance-tab]').forEach((button) => button.addEventListener("click", () => { app.rebalanceTab = button.dataset.rebalanceTab; app.selectedRec = ""; renderRebalance(); }));
   on("#rebalance-search", "input", renderRebalance);
   $$('[data-work-filter]').forEach((button) => button.addEventListener("click", () => { app.workFilter = button.dataset.workFilter; $$('[data-work-filter]').forEach((x) => x.classList.toggle("active", x === button)); renderWorkflow(); }));
