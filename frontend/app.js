@@ -866,6 +866,7 @@ function renderDaily(row, md) {
 // ---------------------------------------------------------------- BOM explosion tab
 
 const mtartLabel = { FERT: "Vehicle", HALB: "Assembly", ROH: "Bought-in" };
+const trunc = (s, n) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
 
 function bomLink(matnr, name) {
   const known = (app.data?.inventory?.rows || []).some((r) => r.matnr === matnr);
@@ -879,12 +880,13 @@ const BOM_NODE_STYLE = {
   ROH:  { fill: "#edf8f2", stroke: "#27845b" },
 };
 
-function bomGraphSvg(row, hierarchy) {
-  // collect nodes and edges; vehicles always land in the final column
+function bomGraphSvg(row, hierarchy, components) {
+  // collect nodes and edges; components fan in from the left, vehicles always
+  // land in the final column on the right
   const nodes = new Map();
   const edges = [];
   nodes.set(row.matnr, { matnr: row.matnr, name: row.name, mtart: row.mtart, col: 0, root: true });
-  let maxMid = 0;
+  let maxMid = 0, maxDown = 0;
   const walk = (parentId, list, depth) => {
     list.forEach((n) => {
       if (!nodes.has(n.matnr)) {
@@ -897,8 +899,23 @@ function bomGraphSvg(row, hierarchy) {
     });
   };
   walk(row.matnr, hierarchy, 1);
+  const walkDown = (parentId, list, depth) => {
+    list.forEach((n) => {
+      if (!nodes.has(n.matnr)) {
+        nodes.set(n.matnr, { matnr: n.matnr, name: n.name, mtart: n.mtart,
+          col: -depth, supplier: n.supplier || "" });
+        maxDown = Math.max(maxDown, depth);
+      }
+      edges.push({ from: n.matnr, to: parentId, qty: n.qty_per });
+      walkDown(n.matnr, n.children || [], depth + 1);
+    });
+  };
+  walkDown(row.matnr, components || [], 1);
   const fertCol = maxMid + 1;
-  nodes.forEach((n) => { if (n.col === Infinity) n.col = fertCol; });
+  nodes.forEach((n) => {
+    if (n.col === Infinity) n.col = fertCol;
+    n.col += maxDown;
+  });
 
   // layout: fixed-width columns, nodes stacked per column
   const NW = 224, NH = 48, GX = 120, GY = 16, PAD = 8;
@@ -915,7 +932,6 @@ function bomGraphSvg(row, hierarchy) {
     });
   });
 
-  const trunc = (s, n) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
   const paths = edges.map((e) => {
     const a = nodes.get(e.from), b = nodes.get(e.to);
     const x1 = a.x + NW, y1 = a.y + NH / 2, x2 = b.x, y2 = b.y + NH / 2;
@@ -930,7 +946,8 @@ function bomGraphSvg(row, hierarchy) {
   const boxes = [...nodes.values()].map((n) => {
     const st = n.root ? BOM_NODE_STYLE.ROOT : (BOM_NODE_STYLE[n.mtart] || BOM_NODE_STYLE.ROH);
     const kind = n.root ? "This material" : mtartLabel[n.mtart] || n.mtart;
-    const sub = n.mtart === "FERT" && n.weekly ? `${n.matnr} · ${nf.format(n.weekly)}/wk build` : n.matnr;
+    const sub = n.mtart === "FERT" && n.weekly ? `${n.matnr} · ${nf.format(n.weekly)}/wk build`
+      : n.supplier ? `${n.matnr} · ${trunc(n.supplier, 22)}` : n.matnr;
     const known = (app.data?.inventory?.rows || []).some((r) => r.matnr === n.matnr);
     return `<g ${known && !n.root ? `data-bom-jump="${escapeHtml(n.matnr)}" style="cursor:pointer"` : ""}>
       <title>${escapeHtml(n.name)} · ${escapeHtml(sub)}</title>
@@ -966,16 +983,16 @@ function renderBomTab(row, md) {
       bom.components.length ? "Direct BOM lines — full tree in the structure below" : "Purchased part — nothing below it"),
   ].join("");
 
-  // hierarchical where-used view as a node/edge graph:
-  // this material -> parent assemblies -> vehicles
+  // full BOM graph: components fan in from the left, this material in the
+  // middle, assemblies and vehicles on the right
   const hierarchy = bom.where_used || [];
   const countNodes = (nodes) => nodes.reduce((sum, n) => sum + 1 + countNodes(n.children || []), 0);
-  $("#bom-hierarchy-count").textContent = `${countNodes(hierarchy)} parent${countNodes(hierarchy) === 1 ? "" : "s"}`;
-  $("#bom-hierarchy").innerHTML = isVehicle
-    ? `<div class="empty-state">This is a finished vehicle — the top of the BOM. Its build structure is in the component tree below.</div>`
-    : hierarchy.length
-      ? bomGraphSvg(row, hierarchy)
-      : `<div class="empty-state">This material is not consumed by any current BOM — it does not feed a vehicle today. That idle status is exactly what the Rebalance Agent's dead-stock radar tracks.</div>`;
+  const nUp = countNodes(hierarchy), nDown = countNodes(bom.components || []);
+  $("#bom-hierarchy-count").textContent =
+    `${nUp} parent${nUp === 1 ? "" : "s"} · ${nDown} component${nDown === 1 ? "" : "s"}`;
+  $("#bom-hierarchy").innerHTML = hierarchy.length || bom.components.length
+    ? bomGraphSvg(row, hierarchy, bom.components)
+    : `<div class="empty-state">This material is not consumed by any current BOM — it does not feed a vehicle today. That idle status is exactly what the Rebalance Agent's dead-stock radar tracks.</div>`;
 
   // models table
   $("#bom-models-card").hidden = !models.length;
@@ -1098,7 +1115,7 @@ function renderPlanVsActual(row, md) {
   requestAnimationFrame(() => drawPvaChart(row, md));
 }
 
-function drawPvaChart(row, md) {
+function drawPvaChart(row, md, hoverIdx = null) {
   const canvas = $("#pva-chart");
   if (!canvas || !$("#material-pva").classList.contains("active")) return;
   const pva = md?.plan_vs_actual;
@@ -1106,6 +1123,7 @@ function drawPvaChart(row, md) {
   const pts = [...(pva?.receipts || [])]
     .filter((r) => r.lead_days != null)
     .sort((a, b) => (a.ordered || "").localeCompare(b.ordered || ""));
+  app._pvaMeta = { pts, planned, production: pva?.mode === "production" };
   const rect = canvas.getBoundingClientRect();
   if (!rect.width || !pts.length) return;
   const ratio = window.devicePixelRatio || 1;
@@ -1151,6 +1169,51 @@ function drawPvaChart(row, md) {
   [...new Set([0, Math.floor((pts.length - 1) / 2), pts.length - 1])].forEach((i) =>
     ctx.fillText(fmtDate(pts[i].received || pts[i].ordered, true), x(i), h - 9));
   ctx.textAlign = "left";
+  if (hoverIdx != null && pts[hoverIdx]) {
+    const hx = x(hoverIdx), hy = y(pts[hoverIdx].lead_days);
+    ctx.strokeStyle = "#5e5d62"; ctx.setLineDash([3, 3]); ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(hx, pad.t); ctx.lineTo(hx, h - pad.b); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = "#2f66d0";
+    ctx.beginPath(); ctx.arc(hx, hy, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.arc(hx, hy, 5, 0, Math.PI * 2); ctx.stroke();
+  }
+}
+
+function pvaChartHover(evt) {
+  const canvas = $("#pva-chart");
+  const tip = $("#pva-chart-tip");
+  const meta = app._pvaMeta;
+  if (!canvas || !tip || !meta?.pts?.length) return;
+  const rect = canvas.getBoundingClientRect();
+  const padL = 40, padR = 18;
+  const frac = (evt.clientX - rect.left - padL) / Math.max(1, rect.width - padL - padR);
+  const idx = Math.max(0, Math.min(meta.pts.length - 1, Math.round(frac * (meta.pts.length - 1))));
+  const p = meta.pts[idx];
+  const d = p.delta_days;
+  const kept = d == null ? "" : d < 0 ? `${nf.format(-d)} d early` : d === 0 ? "On time"
+    : `${nf.format(d)} d late`;
+  const keptCls = d == null || d <= 0 ? "pos" : d <= 2 ? "" : "neg";
+  tip.innerHTML = `<b>${meta.production ? "Order" : "PO"} ${escapeHtml(p.ebeln)}</b>
+    <span>${meta.production ? "Line" : "Supplier"} <i>${escapeHtml(trunc(p.supplier || "—", 20))}</i></span>
+    <span>${meta.production ? "Started" : "Ordered"} <i>${p.ordered ? fmtDate(p.ordered, true) : "—"}</i></span>
+    <span>${meta.production ? "Planned finish" : "Promised"} <i>${p.promised ? fmtDate(p.promised, true) : "—"}</i></span>
+    <span>${meta.production ? "Finished" : "Received"} <i>${p.received ? fmtDate(p.received, true) : "—"}</i></span>
+    <span>Actual ${meta.production ? "cycle" : "lead"} <i>${nf.format(p.lead_days)} d</i></span>
+    <span>Planned <i>${nf.format(meta.planned)} d</i></span>
+    ${kept ? `<span>Promise kept? <i class="${keptCls}">${kept}</i></span>` : ""}
+    <span>Qty <i>${nf.format(p.qty_planned)} → ${nf.format(p.qty_received)}</i></span>`;
+  const xpx = padL + (idx / Math.max(1, meta.pts.length - 1)) * (rect.width - padL - padR);
+  const flip = xpx > rect.width - 200;
+  tip.style.left = `${canvas.offsetLeft + xpx + (flip ? -12 : 12)}px`;
+  tip.style.transform = flip ? "translateX(-100%)" : "";
+  tip.style.top = `${canvas.offsetTop + 10}px`;
+  tip.hidden = false;
+  if (app._pvaHoverIdx !== idx) {
+    app._pvaHoverIdx = idx;
+    drawPvaChart(selectedInventoryRow(), app.materialDetail, idx);
+  }
 }
 
 // ---------------------------------------------------------------- POs & in transit tab
@@ -2960,6 +3023,13 @@ function bindEvents() {
     if (tip) tip.hidden = true;
     app._invHoverIdx = null;
     drawInventoryChart(selectedInventoryRow());
+  });
+  on("#pva-chart", "mousemove", pvaChartHover);
+  on("#pva-chart", "mouseleave", () => {
+    const tip = $("#pva-chart-tip");
+    if (tip) tip.hidden = true;
+    app._pvaHoverIdx = null;
+    drawPvaChart(selectedInventoryRow(), app.materialDetail);
   });
   $$('[data-rebalance-tab]').forEach((button) => button.addEventListener("click", () => { app.rebalanceTab = button.dataset.rebalanceTab; app.selectedRec = ""; renderRebalance(); }));
   on("#rebalance-search", "input", renderRebalance);
