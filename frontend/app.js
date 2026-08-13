@@ -1928,13 +1928,23 @@ function renderSdStudio(c) {
   <div class="sd-studio-grid">
     <div class="sd-steps">
       <section class="sd-step">
-        <header class="sd-step-head"><span class="sd-step-num">1</span><div><h3>Supplier</h3><p>Who is this going to?</p></div>${vendorReview ? sdStepChip("review") : sdStepChip("Selected")}</header>
+        <header class="sd-step-head"><span class="sd-step-num">1</span><div><h3>Supplier</h3><p>${(d.vendor_options?.length || 0) > 1 ? "Compass scored every sourcing option — its pick is preselected." : "Who is this going to?"}</p></div>${vendorReview ? sdStepChip("review") : sdStepChip("Selected")}</header>
         <div class="sd-step-body">
           <div class="sd-partner">
             <span class="sd-avatar">${escapeHtml(sdInitials(c.lifnr_name))}</span>
             <div><strong>${escapeHtml(c.lifnr_name)}</strong><p>${escapeHtml(c.lifnr)}${supplierMetaLine}</p></div>
             ${others.length ? `<button class="sd-link" id="sd-change-supplier">Change</button>` : ""}
           </div>
+          ${(d.vendor_options?.length || 0) > 1 ? `
+          <div class="sd-vendor-opts">${d.vendor_options.map((o) => `
+            <button class="sd-vendor-opt ${o.lifnr === d.vendor.value ? "active" : ""}" data-vendor-opt="${escapeHtml(o.lifnr)}">
+              ${o.recommended ? `<span class="sd-reco">✦ Recommended by Compass</span>` : ""}
+              <strong>${escapeHtml(o.name)}</strong>
+              <small>${o.receipts ? `${o.otd_pct}% on-time · ~${nf.format(o.median_days)}d actual lead · ${o.receipts} receipts` : "No receipt history yet"}</small>
+              ${o.lifnr === d.vendor.value ? `<span class="sd-opt-check">✓ Selected</span>` : ""}
+            </button>`).join("")}
+          </div>
+          ${d.vendor_reason ? `<p class="sd-vendor-reason">✦ ${escapeHtml(d.vendor_reason)}</p>` : ""}` : ""}
           ${vendorReview ? sdField("Vendor", d.vendor, "vendor", `${c.lifnr_name} · ${d.vendor.value}`) : ""}
         </div>
       </section>
@@ -1980,6 +1990,17 @@ function renderSdStudio(c) {
   });
   on("#sd-back", "click", () => { app.sdView = "list"; renderSupplierDesk(); });
   on("#sd-change-supplier", "click", () => { app.selectedCase = others[0].case_id; renderSdStudio(others[0]); });
+  $$("[data-vendor-opt]", host).forEach((b) => b.addEventListener("click", () => {
+    const o = (d.vendor_options || []).find((x) => x.lifnr === b.dataset.vendorOpt);
+    if (!o || o.lifnr === d.vendor.value) return;
+    d.vendor.value = o.lifnr;
+    d.vendor.confirmed = true;
+    c.lifnr = o.lifnr;
+    c.lifnr_name = o.name;
+    if (o.receipts) ev.vendor_history = { n: o.receipts, otd: (o.otd_pct || 0) / 100, median_days: o.median_days };
+    c.review_count = sdCountReview(c.draft);
+    renderSdStudio(c);
+  }));
   on("#sd-custom-note", "input", (e) => { c._note = e.target.value; });
   $$("[data-quick]", host).forEach((b) => b.addEventListener("click", () => {
     const text = SD_QUICK_ADDS[Number(b.dataset.quick)];
@@ -3010,7 +3031,26 @@ function bindEvents() {
     if (app.materialTab === "overview") requestAnimationFrame(() => drawInventoryChart(selectedInventoryRow()));
     if (app.materialTab === "pva") requestAnimationFrame(() => drawPvaChart(selectedInventoryRow(), app.materialDetail));
   }));
-  on("#ai-po-btn", "click", openPoDraftDialog);
+  on("#ai-po-btn", "click", async () => {
+    const btn = $("#ai-po-btn");
+    btn.disabled = true;
+    const label = btn.textContent;
+    btn.textContent = "✦ Compass is drafting…";
+    try {
+      const res = await request(`/api/materials/${encodeURIComponent(app.selectedMaterial)}/po-case`, { method: "POST" });
+      app.supplier = res.state;
+      app.sdTab = "radar";
+      app.selectedCase = res.case_id;
+      app.sdView = "studio";
+      gotoRoute("supplier");
+      toast("Draft PO opened in the Supplier Desk — every field prefilled from the live plan.", "Compass");
+    } catch (error) {
+      toast(error.message, "Draft PO");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = label;
+    }
+  });
   on("#send-to-resolution", "click", () => { gotoRoute("resolution"); toast("Material actions are filtered into the shared workspace.", "Resolution Hub"); });
   on("#daily-action", "click", () => {
     const rec = openRecs().find((r) => r.matnr === app.selectedMaterial);

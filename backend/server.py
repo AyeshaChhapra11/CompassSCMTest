@@ -1246,6 +1246,20 @@ class SdActorBody(BaseModel):
     actor: str = "Buyer"
 
 
+@app.post("/api/materials/{matnr}/po-case")
+def material_po_case(matnr: str):
+    """One-click hand-off from the material workbench: open (or reuse) a
+    Supplier Desk create_po case for this material, sourcing options scored."""
+    conn = conn_()
+    try:
+        case_id = supplier_desk.draft_po_case(conn, matnr)
+        return {"case_id": case_id, "state": supplier_desk.state(conn)}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    finally:
+        conn.close()
+
+
 @app.get("/api/supplier-desk/state")
 def sd_state():
     conn = conn_()

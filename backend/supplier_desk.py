@@ -287,6 +287,134 @@ def _scorecard_cases(conn, today: date) -> list[dict]:
     return cases
 
 
+def _vendor_options(conn, matnr: str, plifz: float) -> tuple[list[dict], str, float, str]:
+    """Every sourcing option for a material, scored from receipt history, with
+    Compass's pick flagged. Returns (options, recommended lifnr, lead, why)."""
+    stats = supply_planner.vendor_stats(conn, matnr)
+    rec_lifnr, rec_lt, rec_note = supply_planner.choose_vendor(conn, matnr, plifz)
+    lifnrs = set(stats) | ({rec_lifnr} if rec_lifnr else set())
+    options = []
+    for lifnr in sorted(lifnrs):
+        s = stats.get(lifnr)
+        options.append({
+            "lifnr": lifnr, "name": agent.vendor_name(conn, lifnr),
+            "receipts": s["n"] if s else 0,
+            "otd_pct": round(100 * s["rate"]) if s else None,
+            "median_days": round(s["median"], 1) if s else None,
+            "recommended": lifnr == rec_lifnr,
+        })
+    options.sort(key=lambda o: (not o["recommended"], -(o["otd_pct"] or 0)))
+    rec = next((o for o in options if o["recommended"]), None)
+    reason = rec_note or (
+        f"{rec['name']} has the best delivery record for this material — "
+        f"{rec['otd_pct']}% on time over {rec['receipts']} receipts, "
+        f"~{rec['median_days']:.0f}-day actual lead time."
+        if rec and rec["receipts"] else "")
+    return options, rec_lifnr, rec_lt, reason
+
+
+def _next_case_id(conn) -> str:
+    r = db.one(conn, "SELECT MAX(CAST(SUBSTR(CASE_ID, 3) AS INTEGER)) AS M "
+                     "FROM ZSDCASE")
+    return f"SD{(r['M'] or 0) + 1:03d}"
+
+
+def draft_po_case(conn, matnr: str, today: date | None = None) -> str:
+    """One-click PO draft from the material workbench: return an open create_po
+    case carrying this material — reusing the radar's case when one exists,
+    otherwise drafting a fresh single-line case — with every sourcing option
+    scored so the buyer can switch suppliers in the studio."""
+    today = today or date.today()
+    ensure_table(conn)
+    marc = db.one(conn, "SELECT * FROM MARC WHERE MATNR=? AND WERKS=?",
+                  (matnr, PLANT)) or {}
+    options, rec_lifnr, rec_lt, reason = _vendor_options(
+        conn, matnr, marc.get("PLIFZ") or 0)
+    # reuse the radar's open case for this material, enriched with the options
+    for r in db.rows(conn, "SELECT CASE_ID, MATERIALS, DRAFT FROM ZSDCASE "
+                           "WHERE CTYPE='create_po' AND STATUS='detected'"):
+        if matnr not in json.loads(r["MATERIALS"] or "[]"):
+            continue
+        draft = json.loads(r["DRAFT"] or "{}")
+        if not draft.get("vendor_options"):
+            draft["vendor_options"] = options
+            draft["vendor_reason"] = reason
+            conn.execute("UPDATE ZSDCASE SET DRAFT=?, UPDATED_AT=? "
+                         "WHERE CASE_ID=?",
+                         (json.dumps(draft), agent.now_ts(), r["CASE_ID"]))
+            conn.commit()
+        return r["CASE_ID"]
+    if not rec_lifnr:
+        raise ValueError(f"no sourcing option found for {matnr}")
+    # no open case: draft one for this material alone
+    res = mrp_engine.run_mrp(conn, materials=[(matnr, PLANT)],
+                             today=today, persist=False)[(matnr, PLANT)]
+    weekly = res["weekly_demand"]
+    eisbe = marc.get("EISBE") or 0
+    stale = weekly > 0 and eisbe > 2.5 * weekly
+    target = (eisbe if eisbe > 0 and not stale
+              else round(supply_planner.DOC_DEM_DAYS
+                         * (weekly / 7 if weekly else 0), 1))
+    walk = supply_planner._phys_walk(res) or [(db.dats(today), res["stock"])]
+    min_bal = min(b for _, b in walk)
+    breach = next(((dt, b) for dt, b in walk if b < target or b < 0), None)
+    if breach:
+        qty = math.ceil(max(target - min_bal, -min_bal)
+                        / supply_planner.LOT_ROUND) * supply_planner.LOT_ROUND
+        need_by = breach[0]
+        qty_conf, qty_note = "high", ""
+    else:
+        # plan is covered — propose a two-week top-up the buyer must size
+        qty = math.ceil(max(2 * (weekly or 0), 1)
+                        / supply_planner.LOT_ROUND) * supply_planner.LOT_ROUND
+        need_by = db.dats(today + timedelta(days=int(rec_lt)))
+        qty_conf = "review"
+        qty_note = ("The 60-day plan is covered — Compass proposes a two-week "
+                    "top-up; size the order before creating it.")
+    price = agent.price_of(conn, matnr, PLANT)
+    eindt = db.dats(max(today + timedelta(days=int(rec_lt)),
+                        db.from_dats(need_by)))
+    stats = supply_planner.vendor_stats(conn, matnr).get(rec_lifnr)
+    name = agent.vendor_name(conn, rec_lifnr)
+    case_id = _next_case_id(conn)
+    days_min = (db.from_dats(need_by) - today).days
+    line = {
+        "matnr": matnr, "mat_name": agent.maktx(conn, matnr),
+        "meins": (db.one(conn, "SELECT MEINS FROM MARA WHERE MATNR=?",
+                         (matnr,)) or {}).get("MEINS", ""),
+        "qty": field(float(qty), qty_conf, qty_note),
+        "unit_price": price, "need_by": need_by, "eindt": eindt,
+        "target_qty": target, "min_bal": round(min_bal, 1),
+        "leadtime_days": rec_lt, "value_inr": round(qty * price, 2),
+        "stats": ({"n": stats["n"], "otd": round(stats["rate"], 2),
+                   "median_days": stats["median"]} if stats else None),
+    }
+    db.insert(conn, "ZSDCASE", {
+        "CASE_ID": case_id, "CTYPE": "create_po", "LIFNR": rec_lifnr,
+        "MATERIALS": json.dumps([matnr]),
+        "TITLE": f"Create purchase order · 1 line(s) · {name}",
+        "SEVERITY": "P1" if days_min <= 7 else "P2",
+        "EVIDENCE": json.dumps({"situations": [
+            {"matnr": matnr, "mat_name": line["mat_name"],
+             "min_bal": line["min_bal"], "target": target,
+             "need_by": need_by}],
+            "vendor_history": line["stats"]}),
+        "DRAFT": json.dumps({
+            "vendor": field(rec_lifnr, "high", reason),
+            "vendor_options": options, "vendor_reason": reason,
+            "payment_terms": field("N030"),
+            "lines": [line],
+            "total_value": line["value_inr"]}),
+        "STATUS": "detected", "DOC": "", "BEFORE_IMAGE": "",
+        "VERIFIED": "", "VERIFY_NOTE": "", "REJECT_REASON": "",
+        "ACTOR": "", "CREATED_AT": agent.now_ts(),
+        "UPDATED_AT": agent.now_ts()})
+    agent.log(conn, "supplier-desk", "draft_po",
+              detail=f"{case_id} drafted from material workbench for {matnr}")
+    conn.commit()
+    return case_id
+
+
 def scan(conn: sqlite3.Connection, today: date | None = None) -> dict:
     """Regenerate detected cases; approved/rejected/undone history is kept."""
     today = today or date.today()
