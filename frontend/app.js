@@ -342,8 +342,16 @@ function networkRows() {
     return textMatch && tabMatch && abcMatch && statusMatch && supplierMatch
       && lineStopMatch && revenueMatch && (!app.networkRiskOnly || row.status !== "healthy");
   }).sort((a, b) => {
+    // priority order: worst status first, then whoever hurts soonest (line
+    // stop or coverage runway), then ABC class, then the money at stake
     const order = { critical: 0, below_safety: 1, supply_late: 2, excess: 3, healthy: 4 };
-    return order[a.status] - order[b.status] || a.name.localeCompare(b.name);
+    const abc = { A: 0, B: 1, C: 2 };
+    const pain = (r) => Math.min(r.line_stop_days ?? 9999, r.cover_days ?? 9999);
+    return order[a.status] - order[b.status]
+      || pain(a) - pain(b)
+      || (abc[a.abc] ?? 3) - (abc[b.abc] ?? 3)
+      || (b.revenue_blocked || 0) - (a.revenue_blocked || 0)
+      || a.name.localeCompare(b.name);
   });
 }
 
