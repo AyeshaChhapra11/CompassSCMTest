@@ -338,6 +338,9 @@ tr.asn-covered td { background: #fbfdf9; }
 #material-bom .detail-card, #material-pva .detail-card, #material-pipeline .detail-card { margin-top: 14px; min-height: 0; }
 .bom-node.root { background: var(--accent-soft); border: 1px solid #f4c9b6; border-radius: 10px; margin-top: 10px; padding-left: 10px; }
 .bom-node.root .bom-qty { background: var(--accent); color: white; }
+.bom-graph-wrap { overflow-x: auto; }
+.bom-graph-wrap svg [data-bom-jump]:hover rect { filter: brightness(.96); }
+.bom-graph-caption { margin: 6px 2px 2px; color: var(--ink-3); font-size: 10px; text-align: center; }
 .bom-jump { border: 0; background: transparent; padding: 0; color: inherit; font: inherit; font-weight: 700; text-decoration: underline dotted var(--ink-3); text-underline-offset: 3px; cursor: pointer; text-align: left; }
 .bom-jump:hover { color: var(--accent); text-decoration-color: var(--accent); }
 .bom-tree { margin-top: 10px; }

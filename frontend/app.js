@@ -864,6 +864,81 @@ function bomLink(matnr, name) {
   return known ? `<button class="bom-jump" data-bom-jump="${escapeHtml(matnr)}">${escapeHtml(name)}</button>` : escapeHtml(name);
 }
 
+const BOM_NODE_STYLE = {
+  ROOT: { fill: "#fff0ea", stroke: "#e85a30" },
+  HALB: { fill: "#f3efff", stroke: "#7356b7" },
+  FERT: { fill: "#edf3ff", stroke: "#2f66d0" },
+  ROH:  { fill: "#edf8f2", stroke: "#27845b" },
+};
+
+function bomGraphSvg(row, hierarchy) {
+  // collect nodes and edges; vehicles always land in the final column
+  const nodes = new Map();
+  const edges = [];
+  nodes.set(row.matnr, { matnr: row.matnr, name: row.name, mtart: row.mtart, col: 0, root: true });
+  let maxMid = 0;
+  const walk = (parentId, list, depth) => {
+    list.forEach((n) => {
+      if (!nodes.has(n.matnr)) {
+        nodes.set(n.matnr, { matnr: n.matnr, name: n.name, mtart: n.mtart,
+          col: n.mtart === "FERT" ? Infinity : depth, weekly: n.weekly_build || 0 });
+        if (n.mtart !== "FERT") maxMid = Math.max(maxMid, depth);
+      }
+      edges.push({ from: parentId, to: n.matnr, qty: n.qty_per });
+      walk(n.matnr, n.children || [], depth + 1);
+    });
+  };
+  walk(row.matnr, hierarchy, 1);
+  const fertCol = maxMid + 1;
+  nodes.forEach((n) => { if (n.col === Infinity) n.col = fertCol; });
+
+  // layout: fixed-width columns, nodes stacked per column
+  const NW = 224, NH = 48, GX = 120, GY = 16, PAD = 8;
+  const cols = [];
+  nodes.forEach((n) => { (cols[n.col] ||= []).push(n); });
+  const maxRows = Math.max(...cols.map((c) => (c || []).length));
+  const height = PAD * 2 + maxRows * NH + (maxRows - 1) * GY;
+  const width = PAD * 2 + cols.length * NW + (cols.length - 1) * GX;
+  cols.forEach((list, ci) => {
+    const colH = list.length * NH + (list.length - 1) * GY;
+    list.forEach((n, i) => {
+      n.x = PAD + ci * (NW + GX);
+      n.y = PAD + (height - 2 * PAD - colH) / 2 + i * (NH + GY);
+    });
+  });
+
+  const trunc = (s, n) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
+  const paths = edges.map((e) => {
+    const a = nodes.get(e.from), b = nodes.get(e.to);
+    const x1 = a.x + NW, y1 = a.y + NH / 2, x2 = b.x, y2 = b.y + NH / 2;
+    const mx = (x1 + x2) / 2;
+    const lx = x2 - 34, ly = y2 - (y2 >= y1 ? 8 : -14);
+    return `<path d="M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}" fill="none" stroke="#c9c7c5" stroke-width="1.5"/>
+      <circle cx="${x2}" cy="${y2}" r="3" fill="#c9c7c5"/>
+      <g><rect x="${lx - 4}" y="${ly - 10}" width="34" height="14" rx="7" fill="#ffffff" stroke="#e6e5e5"/>
+      <text x="${lx + 13}" y="${ly}" text-anchor="middle" font-size="9" font-weight="700" fill="#5e5d62">${nf.format(e.qty)}×</text></g>`;
+  }).join("");
+
+  const boxes = [...nodes.values()].map((n) => {
+    const st = n.root ? BOM_NODE_STYLE.ROOT : (BOM_NODE_STYLE[n.mtart] || BOM_NODE_STYLE.ROH);
+    const kind = n.root ? "This material" : mtartLabel[n.mtart] || n.mtart;
+    const sub = n.mtart === "FERT" && n.weekly ? `${n.matnr} · ${nf.format(n.weekly)}/wk build` : n.matnr;
+    const known = (app.data?.inventory?.rows || []).some((r) => r.matnr === n.matnr);
+    return `<g ${known && !n.root ? `data-bom-jump="${escapeHtml(n.matnr)}" style="cursor:pointer"` : ""}>
+      <title>${escapeHtml(n.name)} · ${escapeHtml(sub)}</title>
+      <rect x="${n.x}" y="${n.y}" width="${NW}" height="${NH}" rx="10" fill="${st.fill}" stroke="${st.stroke}" stroke-width="${n.root ? 1.6 : 1.2}"/>
+      <text x="${n.x + 12}" y="${n.y + 19}" font-size="11" font-weight="700" fill="#1d1d1f">${escapeHtml(trunc(n.name, 30))}</text>
+      <text x="${n.x + 12}" y="${n.y + 35}" font-size="9" fill="#5e5d62">${escapeHtml(sub)}</text>
+      <text x="${n.x + NW - 10}" y="${n.y + 19}" text-anchor="end" font-size="8" font-weight="800" letter-spacing=".06em" fill="${st.stroke}">${escapeHtml(kind.toUpperCase())}</text>
+    </g>`;
+  }).join("");
+
+  return `<div class="bom-graph-wrap"><svg viewBox="0 0 ${width} ${height}" role="img"
+    aria-label="Where-used graph for ${escapeHtml(row.name)}" style="width:100%;max-width:${width}px;display:block;margin:14px auto 4px;font-family:inherit">
+    ${paths}${boxes}</svg>
+    <p class="bom-graph-caption">Each edge reads left to right: <b>n×</b> is how many of this part one unit of the target needs. Click a node to open it.</p></div>`;
+}
+
 function renderBomTab(row, md) {
   const bom = md?.bom || { components: [], parents: [] };
   const models = md?.used_in_models || [];
@@ -883,19 +958,15 @@ function renderBomTab(row, md) {
       bom.components.length ? "Direct BOM lines — full tree in the structure below" : "Purchased part — nothing below it"),
   ].join("");
 
-  // hierarchical where-used view: this material -> parent assemblies -> vehicles
+  // hierarchical where-used view as a node/edge graph:
+  // this material -> parent assemblies -> vehicles
   const hierarchy = bom.where_used || [];
   const countNodes = (nodes) => nodes.reduce((sum, n) => sum + 1 + countNodes(n.children || []), 0);
   $("#bom-hierarchy-count").textContent = `${countNodes(hierarchy)} parent${countNodes(hierarchy) === 1 ? "" : "s"}`;
-  const renderUp = (n, depth) => `<div class="bom-node up" style="--depth:${depth}">
-      <span class="bom-qty">${nf.format(n.qty_per)}×</span>
-      <div class="bom-node-copy"><strong>${bomLink(n.matnr, n.name)}</strong><small>${escapeHtml(n.matnr)} · needs ${nf.format(n.qty_per)} of this part per unit${n.mtart === "FERT" && n.weekly_build ? ` · ${nf.format(n.weekly_build)} vehicles committed per week` : ""}</small></div>
-      <span class="mtart-badge mtart-${escapeHtml(n.mtart)}">${escapeHtml(mtartLabel[n.mtart] || n.mtart)}</span>
-    </div>${(n.children || []).map((c) => renderUp(c, depth + 1)).join("")}`;
   $("#bom-hierarchy").innerHTML = isVehicle
     ? `<div class="empty-state">This is a finished vehicle — the top of the BOM. Its build structure is in the component tree below.</div>`
     : hierarchy.length
-      ? `<div class="bom-tree bom-uptree"><div class="bom-node root"><span class="bom-qty">◉</span><div class="bom-node-copy"><strong>${escapeHtml(row.name)}</strong><small>${escapeHtml(row.matnr)} · this material</small></div><span class="mtart-badge mtart-${escapeHtml(row.mtart)}">${escapeHtml(mtartLabel[row.mtart] || row.mtart)}</span></div>${hierarchy.map((n) => renderUp(n, 1)).join("")}</div>`
+      ? bomGraphSvg(row, hierarchy)
       : `<div class="empty-state">This material is not consumed by any current BOM — it does not feed a vehicle today. That idle status is exactly what the Rebalance Agent's dead-stock radar tracks.</div>`;
 
   // models table
