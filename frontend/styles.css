@@ -357,6 +357,8 @@ tr.asn-covered td { background: #fbfdf9; }
 .mtart-HALB { background: var(--purple-soft); color: var(--purple); }
 .mtart-ROH { background: var(--green-soft); color: var(--green); }
 
+.tab-caption { margin: 0; padding: 9px 17px 0; color: var(--ink-2); font-size: 11px; }
+
 /* ---- rebalance radar / rec panel ---- */
 .excess-chart-pane { position: relative; }
 .date-label { color: var(--ink-3); font-size: 9px; text-transform: uppercase; letter-spacing: .05em; font-weight: 700; }

@@ -35,13 +35,31 @@ and what will it cost us if it does?*
   units it can still recover, revenue it can protect, overstock positions,
   cash parked in excess, purchase orders that can safely be cancelled, and
   spend it can recall.
-- **Projection explorer** — every material's next 60 days in one table, with
-  five views (whole network, overstock, run-out risk, coverage, and a network
-  map of India). Rows are **sorted by priority**: worst status first, then
-  whoever hurts soonest, then ABC class, then money at stake. Each row shows
-  supplier reliability, days of cover, line-stop date, lines affected,
-  revenue blocked, a 60-day health strip, and **safety stock as
-  "have / target"** so a missing or inflated buffer is visible at a glance.
+- **Projection explorer** — every material's next 60 days in one table. Rows
+  are **sorted by priority**: worst status first, then whoever hurts soonest,
+  then ABC class, then money at stake. Five tabs, each answering a different
+  question:
+  - **Whole network** — *"what needs my attention today?"* The full board:
+    every material with its status, supplier reliability (actual lead time
+    and on-time %), days of cover, the projected line-stop date, how many
+    build lines it starves, the revenue blocked behind them, a 60-day health
+    strip, and a hand-off button naming the agent that fixes it.
+  - **Overstock** — *"where is my cash sleeping?"* Materials sitting above
+    their plan target: the surplus quantity, the cash trapped in it, and the
+    date the stock went idle. Hand-offs lead to the Rebalance Agent.
+  - **Run-out risk** — *"what stops a line, and when?"* Critical and
+    below-safety materials: the run-out date, the deepest projected
+    shortfall, days left to act, and whether an **inbound ASN already covers
+    the dip** — so nobody expedites what's already on a truck.
+  - **Coverage** — *"is my replenishment healthy?"* On-hand stock against
+    daily burn, days of cover, **safety stock as have / target** (amber when
+    the buffer is missing or the setting is inflated), and everything
+    inbound over the next 60 days.
+  - **Network map** — *"where is all of this physically?"* Plants, suppliers
+    and dispatch yards on a map of India, with supply lanes highlighted
+    where a vendor runs late or customer revenue is at risk.
+  All tabs share the same search and filters (status, supplier, ABC class,
+  days-to-line-stop, revenue blocked) and the ABC risk strip.
 - **Smart hand-offs** — every row already names the right agent for the fix
   ("Create PO plan", "Rebalance stock"), and when an in-transit shipment
   already covers a dip the agent says so ("Covered · track shipment") instead

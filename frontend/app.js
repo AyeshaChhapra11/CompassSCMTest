@@ -568,8 +568,18 @@ function renderAbcStrip() {
   }));
 }
 
+const NETWORK_TAB_CAPTIONS = {
+  all: "Every material the agent tracks, ranked by priority — status, supplier reliability, days of cover, the projected line-stop date, build lines affected and the revenue blocked behind them. The last column names the agent that fixes it.",
+  excess: "Materials sitting above their plan target — how many units are surplus, the cash trapped in them, and when they went idle. Hand-offs lead to the Rebalance Agent to move, trim or liquidate.",
+  stockout: "Materials projected to run out — the run-out date, the deepest shortfall, days left to act, and whether an inbound shipment already covers the dip before anyone spends money.",
+  supply: "The replenishment health of every material — on-hand stock against daily burn, days of cover, safety stock as have / target, and what's inbound over the next 60 days.",
+  map: "The physical network on the map of India — plants, suppliers and dispatch yards, with supply lanes highlighted where a vendor is running late or revenue is at risk.",
+};
+
 function renderNetworkTable() {
   renderAbcStrip();
+  const caption = $("#network-tab-caption");
+  if (caption) caption.textContent = NETWORK_TAB_CAPTIONS[app.networkTab] || "";
   const isMap = app.networkTab === "map";
   $("#network-filterbar").hidden = isMap;
   $("#network-table-wrap").hidden = isMap;
