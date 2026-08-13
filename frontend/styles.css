@@ -357,6 +357,12 @@ tr.asn-covered td { background: #fbfdf9; }
 .mtart-HALB { background: var(--purple-soft); color: var(--purple); }
 .mtart-ROH { background: var(--green-soft); color: var(--green); }
 
+/* ---- rebalance radar / rec panel ---- */
+.excess-chart-pane { position: relative; }
+.date-label { color: var(--ink-3); font-size: 9px; text-transform: uppercase; letter-spacing: .05em; font-weight: 700; }
+.sd-draft-btn { color: var(--purple); border-color: #e3dafb; background: var(--purple-soft); }
+.sd-draft-btn:hover { background: #eae2ff; }
+
 /* ---- supplier desk: sourcing options ---- */
 .sd-vendor-opts { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 12px; }
 .sd-vendor-opt { position: relative; text-align: left; border: 1px solid var(--line); border-radius: 11px; background: var(--surface); padding: 12px 13px; display: grid; gap: 4px; transition: .15s ease; }

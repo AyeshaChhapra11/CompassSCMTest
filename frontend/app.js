@@ -1389,8 +1389,8 @@ function radarRows() {
     seen.add(rec.matnr);
     out.push({ matnr: rec.matnr, name: rec.mat_name, meins: rec.meins,
       site: plantName[rec.from_werks] || "Nashik plant depot", werks: rec.from_werks || "1100",
-      qty: rec.qty, value: rec.value_inr, date: rec.need_by, action: "Rebalance",
-      tone: "healthy", row: invByMatnr[rec.matnr] });
+      qty: rec.qty, value: rec.value_inr, date: rec.need_by, date_label: "Needed at Chakan by",
+      action: "Rebalance", tone: "healthy", row: invByMatnr[rec.matnr] });
   });
   // 2. excess against the plan target: liquidation candidates
   (app.data.inventory.rows || []).filter(hasExcess).forEach((row) => {
@@ -1399,8 +1399,8 @@ function radarRows() {
     const info = excessInfo(row);
     out.push({ matnr: row.matnr, name: row.name, meins: row.meins,
       site: "Chakan vehicle plant", werks: "1000",
-      qty: info.qty, value: info.value, date: info.date, action: "Liquidate",
-      tone: "excess", row });
+      qty: info.qty, value: info.value, date: info.date, date_label: "Surplus builds from",
+      action: "Liquidate", tone: "excess", row });
   });
   // 3. dead orphans & slow movers with their dispositions
   (app.data?.control?.slow_dead?.items || []).forEach((x) => {
@@ -1408,7 +1408,8 @@ function radarRows() {
     seen.add(x.matnr);
     out.push({ matnr: x.matnr, name: x.name, meins: x.meins,
       site: "Chakan vehicle plant", werks: "1000",
-      qty: x.stock, value: x.tied_value, date: x.last_receipt, action: x.cls === "dead" ? x.rec_title : "Optimize",
+      qty: x.stock, value: x.tied_value, date: x.last_receipt, date_label: "Last goods receipt",
+      action: x.cls === "dead" ? x.rec_title : "Optimize",
       tone: x.cls === "dead" ? "short" : "buffer", row: invByMatnr[x.matnr], dead: x });
   });
   return out.sort((a, b) => (b.value || 0) - (a.value || 0));
@@ -1424,7 +1425,7 @@ function renderExcessAlerts() {
       <td><strong>${escapeHtml(a.name)}</strong><br><small>${escapeHtml(a.matnr)}</small></td>
       <td class="num"><strong>${nf.format(a.qty)} ${escapeHtml(a.meins)}</strong></td>
       <td class="num"><strong>${fmtMoney(a.value)}</strong></td>
-      <td>${a.date ? fmtDate(a.date) : "—"}</td>
+      <td>${a.date ? `<small class="date-label">${escapeHtml(a.date_label || "")}</small><br><strong>${fmtDate(a.date)}</strong>` : "—"}</td>
       <td><span class="status-pill status-${a.tone}">${escapeHtml(a.action)}</span></td>
     </tr>`).join("") : `<tr><td colspan="6"><div class="empty-state">Nothing needs rebalancing, liquidation, or disposition right now.</div></td></tr>`;
   $$('[data-excess]', $("#excess-body")).forEach((tr) => tr.addEventListener("click", () => {
@@ -1444,8 +1445,9 @@ function renderExcessAlerts() {
   requestAnimationFrame(() => drawExcessChart(chartAlert));
 }
 
-function drawExcessChart(alert) {
+function drawExcessChart(alert, hoverIdx = null) {
   const canvas = $("#excess-chart");
+  app._excessAlert = alert;
   if (!canvas || !$("#page-rebalance").classList.contains("active")) return;
   const rect = canvas.getBoundingClientRect();
   if (!rect.width) return;
@@ -1488,6 +1490,46 @@ function drawExcessChart(alert) {
   ctx.fillStyle = "#929097"; ctx.textAlign = "center";
   labels.forEach((i) => ctx.fillText(fmtDate(points[i].d, true), x(i), h - 8));
   ctx.textAlign = "left";
+  if (hoverIdx != null && points[hoverIdx]) {
+    const hx = x(hoverIdx), hy = y(points[hoverIdx].b);
+    ctx.strokeStyle = "#5e5d62"; ctx.setLineDash([3, 3]); ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(hx, pad.t); ctx.lineTo(hx, h - pad.b); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = "#2f66d0";
+    ctx.beginPath(); ctx.arc(hx, hy, 4.5, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.arc(hx, hy, 4.5, 0, Math.PI * 2); ctx.stroke();
+  }
+}
+
+function excessChartHover(evt) {
+  const canvas = $("#excess-chart");
+  const tip = $("#excess-chart-tip");
+  const alert = app._excessAlert;
+  const points = alert?.row?.projection || [];
+  if (!canvas || !tip || !points.length) return;
+  const rect = canvas.getBoundingClientRect();
+  const padL = 46, padR = 14;
+  const frac = (evt.clientX - rect.left - padL) / Math.max(1, rect.width - padL - padR);
+  const idx = Math.max(0, Math.min(points.length - 1, Math.round(frac * (points.length - 1))));
+  const p = points[idx];
+  const target = alert.info?.target;
+  const over = target != null ? p.b - target : null;
+  tip.innerHTML = `<b>${fmtDate(p.d)}</b>
+    <span>Projected balance <i>${nf.format(p.b)} ${escapeHtml(alert.row.meins)}</i></span>
+    ${target != null ? `<span>Plan target <i>${nf.format(target)}</i></span>` : ""}
+    ${over != null && over > 0 ? `<span>Above target <i class="neg">+${nf.format(over)}</i></span><span class="tip-note">${fmtMoney(over * unitPrice(alert.row))} of capital asleep</span>`
+      : over != null ? `<span>Within target <i class="pos">${nf.format(over)}</i></span>` : ""}`;
+  const xpx = padL + (idx / Math.max(1, points.length - 1)) * (rect.width - padL - padR);
+  const flip = xpx > rect.width - 180;
+  tip.style.left = `${canvas.offsetLeft + xpx + (flip ? -12 : 12)}px`;
+  tip.style.transform = flip ? "translateX(-100%)" : "";
+  tip.style.top = `${canvas.offsetTop + 12}px`;
+  tip.hidden = false;
+  if (app._excessHoverIdx !== idx) {
+    app._excessHoverIdx = idx;
+    drawExcessChart(alert, idx);
+  }
 }
 
 function renderRebalance() {
@@ -1586,8 +1628,27 @@ function renderRecommendationPanel(rec) {
     <div class="move-flow"><div class="location-box"><small>${isReduce ? "Release from" : "Source"}</small><strong>${escapeHtml(source)}</strong><span>${isTransfer ? `${nf.format(app.network?.warehouse?.stock?.find((s) => s.matnr === rec.matnr)?.qty || rec.qty)} units available` : isReduce ? `${rec.ops?.length || 1} supply document(s)` : `${rec.leadtime_days} day lead time`}</span></div><div class="flow-arrow">→</div><div class="location-box"><small>${isReduce ? "Benefit" : "Destination"}</small><strong>${escapeHtml(target)}</strong><span>${isReduce ? "Capital returned to plan" : `Need by ${fmtDate(rec.need_by)}`}</span></div></div>
     <div class="impact-grid"><div class="impact-stat"><small>${isReduce ? "Capital released" : "Value protected"}</small><strong>${fmtMoney(rec.value_inr)}</strong></div><div class="impact-stat"><small>${isTransfer ? "Transit" : isReduce ? "Demand coverage" : "Supplier lead time"}</small><strong>${isTransfer ? `${rec.leadtime_days} days` : isReduce ? "60 days checked" : `${rec.leadtime_days} days`}</strong></div><div class="impact-stat"><small>Quantity</small><strong>${nf.format(rec.qty)} ${escapeHtml(rec.meins)}</strong></div></div>
     <div class="why-box"><strong>✦ WHY AI CHOSE THIS</strong><p>${escapeHtml(rec.rationale)}</p></div>
-    <div class="rec-actions"><button class="outline-button" data-rec-work="${rec.rec_id}">Assign to a peer</button><button class="primary-button" data-rec-primary="${rec.rec_id}">${primaryLabel} <span>→</span></button></div>`;
+    <div class="rec-actions"><button class="outline-button" data-rec-work="${rec.rec_id}">Assign to a peer</button><button class="outline-button sd-draft-btn" data-rec-draft="${rec.rec_id}">✦ ${isReduce ? "Draft liquidation review" : isTransfer ? "Draft transfer order" : "Draft purchase order"}</button><button class="primary-button" data-rec-primary="${rec.rec_id}">${primaryLabel} <span>→</span></button></div>`;
   $('[data-rec-work]', host).addEventListener("click", () => { gotoRoute("resolution", rec.matnr); toast("Recommendation opened in the Resolution Hub.", "Assigned"); });
+  $('[data-rec-draft]', host).addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    const label = btn.textContent;
+    btn.textContent = "✦ Compass is drafting…";
+    try {
+      const res = await request(`/api/supply/recs/${rec.rec_id}/draft-case`, { method: "POST" });
+      app.supplier = res.state;
+      app.sdTab = "radar";
+      app.selectedCase = res.case_id;
+      app.sdView = "studio";
+      gotoRoute("supplier");
+      toast("Draft opened in the Supplier Desk — every detail carried over from the recommendation.", "Compass");
+    } catch (error) {
+      toast(error.message, "Draft");
+      btn.disabled = false;
+      btn.textContent = label;
+    }
+  });
   $('[data-rec-primary]', host).addEventListener("click", () => rec.rtype === "buy" ? gotoRoute("material", rec.matnr) : openActionDialog(rec.rec_id));
 }
 
@@ -1599,8 +1660,9 @@ const sdSevRank = { P1: 0, P2: 1, P3: 2 };
 const sdTypeLabel = {
   create_po: "Create purchase order", escalation: "Delivery escalation",
   quality_claim: "Quality claim / debit note", scorecard: "Supplier scorecard",
+  rebalance_memo: "Rebalance instruction",
 };
-const sdTypeIcon = { create_po: "▤", escalation: "⚑", quality_claim: "◈", scorecard: "★" };
+const sdTypeIcon = { create_po: "▤", escalation: "⚑", quality_claim: "◈", scorecard: "★", rebalance_memo: "⇄" };
 
 async function loadSupplierDesk(scan = false) {
   try {
@@ -1710,6 +1772,11 @@ function sdEvidenceBlock(c) {
     return `<div class="impact-grid"><div class="impact-stat"><small>Blocked on site</small><strong>${nf.format(ev.blocked_qty)}</strong></div><div class="impact-stat"><small>Unit price</small><strong>${fmtMoney(ev.unit_price)}</strong></div><div class="impact-stat"><small>Returned (122)</small><strong>${nf.format(ev.returns.reduce((s, r) => s + r.MENGE, 0))}</strong></div></div>
       <div class="two-col-note"><div><small>GOODS-RECEIPT REFERENCES</small><p>${refs}</p></div><div><small>RETURN MOVEMENTS</small><p>${rets}</p></div></div>`;
   }
+  if (c.ctype === "rebalance_memo") {
+    const isTransfer = c.draft.memo_kind === "transfer";
+    return `<div class="impact-grid"><div class="impact-stat"><small>${isTransfer ? "Move" : "Trim"}</small><strong>${nf.format(ev.qty)} ${escapeHtml(ev.meins || "ST")}</strong></div><div class="impact-stat"><small>Value</small><strong>${fmtMoney(ev.value_inr)}</strong></div><div class="impact-stat"><small>${isTransfer ? "Lane" : "Plan target"}</small><strong>${isTransfer ? `${escapeHtml(ev.from_name)} → Chakan` : nf.format(ev.target_qty)}</strong></div><div class="impact-stat"><small>Need by</small><strong>${fmtDate(ev.need_by)}</strong></div></div>
+      <div class="why-box"><strong>✦ WHY AI CHOSE THIS</strong><p>${escapeHtml(ev.rationale)}</p></div>`;
+  }
   return `<div class="impact-grid"><div class="impact-stat"><small>On-time delivery</small><strong>${Math.round(c.evidence.otd * 100)}%</strong></div><div class="impact-stat"><small>Quality</small><strong>${nf.format(c.evidence.ppm)} PPM</strong></div><div class="impact-stat"><small>Receipts</small><strong>${c.evidence.receipts}</strong></div><div class="impact-stat"><small>Spend</small><strong>${fmtMoney(c.evidence.spend)}</strong></div></div>`;
 }
 
@@ -1726,6 +1793,9 @@ function sdDraftBlock(c) {
   if (c.ctype === "quality_claim") {
     return sdField("Reason", d.reason, "reason") + sdField("Claim quantity", d.claim_qty, "claim_qty") + sdField("Claim amount (₹)", d.claim_amount, "claim_amount") + sdField("8D response due", d.eight_d_due, "eight_d_due");
   }
+  if (c.ctype === "rebalance_memo") {
+    return sdField("Quantity", d.qty, "qty") + sdField("Need by", d.need_by, "need_by") + sdField("Instruction", d.instruction, "instruction");
+  }
   return sdField("Grade", d.grade, "grade") + sdField("Responsiveness", d.responsiveness, "responsiveness") + sdField("Collaboration", d.collaboration, "collaboration") + sdField("Summary", d.summary, "summary");
 }
 
@@ -1740,6 +1810,7 @@ function sdRecommendation(c) {
   if (c.ctype === "quality_claim") {
     return `${nf.format(ev.blocked_qty)} units sit in blocked stock traced to this vendor's receipts. The agent drafted a debit note for ${fmtMoney(c.draft.claim_amount.value)} with the GR references attached — confirm the amount before it becomes a financial claim.`;
   }
+  if (c.ctype === "rebalance_memo") return ev.rationale || "Drafted from the Rebalance Agent's open recommendation.";
   return `${ev.receipts} receipts over the last ${ev.period_days} days: ${Math.round(ev.otd * 100)}% on time, ${nf.format(ev.ppm)} PPM. The agent proposes grade ${c.draft.grade.value} — the subjective ratings are yours to set before this goes to the supplier.`;
 }
 
@@ -1748,6 +1819,7 @@ const sdStudioMeta = {
   escalation: { title: "Draft delivery escalation", open: "Draft escalation", cta: "✉ Dispatch escalation", output: "Escalation letter · A4", outputNote: "with the past-due evidence pack", toast: "dispatched to the supplier — it's in your outbox" },
   quality_claim: { title: "Draft debit note", open: "Draft debit note", cta: "◈ Send debit note", output: "Debit note · A4", outputNote: "with GR references attached", toast: "sent to the supplier — it's in your outbox" },
   scorecard: { title: "Draft supplier scorecard", open: "Draft scorecard", cta: "★ Publish scorecard", output: "Scorecard · A4", outputNote: "for the periodic review", toast: "published to the supplier — it's in your outbox" },
+  rebalance_memo: { title: "Draft rebalance instruction", open: "Generate instruction", cta: "⇄ Generate instruction", output: "Rebalance memo · A4", outputNote: "internal logistics instruction", toast: "generated — it's in your outbox" },
 };
 
 const sdChecklists = {
@@ -1762,6 +1834,12 @@ const sdChecklists = {
     "Collected the return movements (122) already posted…",
     "Valued the claim at moving-average price…",
     "Drafted the 8D request with a 14-day response window…",
+  ],
+  rebalance_memo: [
+    "Read the 60-day plan on both sides of the network…",
+    "Checked transit time, safety stock and cash impact…",
+    "Sized the move to restore the plan target — nothing more…",
+    "Drafted the instruction for your sign-off…",
   ],
   scorecard: [
     "Read every goods receipt from the review period…",
@@ -1818,6 +1896,7 @@ function sdTopValue(c) {
   if (c.ctype === "create_po") return `${d.lines.length} line${d.lines.length === 1 ? "" : "s"} · ${fmtMoney(d.total_value)}`;
   if (c.ctype === "escalation") return `${ev.past_due.length} past-due · ${fmtMoney(ev.total_value)}`;
   if (c.ctype === "quality_claim") return `claim ${fmtMoney(d.claim_amount.value)}`;
+  if (c.ctype === "rebalance_memo") return `${nf.format(d.qty.value)} ${ev.meins || "ST"} · ${fmtMoney(d.total_value)}`;
   return `proposed grade ${d.grade.value}`;
 }
 
@@ -1848,6 +1927,16 @@ function sdRailRows(c) {
       ["Blocked", nf.format(ev.blocked_qty), "units in quality stock"],
       ["Claim", fmtMoney(d.claim_amount.value), `${nf.format(d.claim_qty.value)} units at ${fmtMoney(ev.unit_price)}`],
       ["8D due", fmtDate(d.eight_d_due.value), "response window"],
+    ];
+  }
+  if (c.ctype === "rebalance_memo") {
+    const isTransfer = c.draft.memo_kind === "transfer";
+    return [
+      ["Recipient", escapeHtml(c.lifnr_name), "internal · Sahyadri Motors network"],
+      [isTransfer ? "Move" : "Trim", `${nf.format(c.draft.qty.value)} ${escapeHtml(ev.meins || "ST")}`, escapeHtml(ev.mat_name)],
+      ["Value", fmtMoney(ev.value_inr), isTransfer ? "stock put back to work" : "working capital released"],
+      ["Need by", fmtDate(c.draft.need_by.value), isTransfer ? `${nf.format(ev.leadtime_days)}-day internal transit` : "before the surplus deepens"],
+      ...(isTransfer ? [["Lane", `${escapeHtml(ev.from_name)} → Chakan`, "stock transport order · UB"]] : []),
     ];
   }
   return [
@@ -1928,11 +2017,11 @@ function renderSdStudio(c) {
   <div class="sd-studio-grid">
     <div class="sd-steps">
       <section class="sd-step">
-        <header class="sd-step-head"><span class="sd-step-num">1</span><div><h3>Supplier</h3><p>${(d.vendor_options?.length || 0) > 1 ? "Compass scored every sourcing option — its pick is preselected." : "Who is this going to?"}</p></div>${vendorReview ? sdStepChip("review") : sdStepChip("Selected")}</header>
+        <header class="sd-step-head"><span class="sd-step-num">1</span><div><h3>${c.ctype === "rebalance_memo" ? "Recipient" : "Supplier"}</h3><p>${(d.vendor_options?.length || 0) > 1 ? "Compass scored every sourcing option — its pick is preselected." : "Who is this going to?"}</p></div>${vendorReview ? sdStepChip("review") : sdStepChip("Selected")}</header>
         <div class="sd-step-body">
           <div class="sd-partner">
             <span class="sd-avatar">${escapeHtml(sdInitials(c.lifnr_name))}</span>
-            <div><strong>${escapeHtml(c.lifnr_name)}</strong><p>${escapeHtml(c.lifnr)}${supplierMetaLine}</p></div>
+            <div><strong>${escapeHtml(c.lifnr_name)}</strong><p>${c.ctype === "rebalance_memo" ? "Internal · Sahyadri Motors network" : escapeHtml(c.lifnr)}${supplierMetaLine}</p></div>
             ${others.length ? `<button class="sd-link" id="sd-change-supplier">Change</button>` : ""}
           </div>
           ${(d.vendor_options?.length || 0) > 1 ? `
@@ -2131,6 +2220,23 @@ function sdDocument(c) {
       </div>
       ${sdDocNote(c)}
       ${sdDocFoot(c, "Awaiting approval — the claim is raised only when a named approver signs off")}
+    </div>`;
+  }
+  if (c.ctype === "rebalance_memo") {
+    const isTransfer = d.memo_kind === "transfer";
+    return `<div class="po-sheet">
+      ${sdDocHead(c, isTransfer ? "Stock transfer order" : "Liquidation review", created && c.doc ? c.doc : `DRAFT · ${c.case_id}`)}
+      <div class="po-parties">
+        <div><small>To</small><strong>${escapeHtml(c.lifnr_name)}</strong><p>Internal · Sahyadri Motors network</p></div>
+        <div><small>From</small><strong>Compass supply planning · Chakan</strong><p>Raised from the Rebalance Agent's verified recommendation</p></div>
+      </div>
+      <table class="po-table"><thead><tr><th>Material</th><th class="num">Quantity</th>${isTransfer ? `<th>From</th><th>To</th>` : `<th class="num">Plan target</th>`}<th>Need by</th><th class="num">Value (₹)</th></tr></thead>
+      <tbody><tr><td><b>${escapeHtml(ev.matnr)}</b><br>${escapeHtml(ev.mat_name)}</td><td class="num">${nf.format(Number(d.qty.value) || 0)} ${escapeHtml(ev.meins || "ST")}</td>${isTransfer ? `<td>${escapeHtml(ev.from_name)}</td><td>Chakan vehicle plant · 1000</td>` : `<td class="num">${nf.format(ev.target_qty)}</td>`}<td>${fmtDate(d.need_by.value)}</td><td class="num">${nf.format(ev.value_inr)}</td></tr></tbody></table>
+      <div class="po-subject"><small>Instruction</small></div>
+      <p class="po-message">${escapeHtml(d.instruction.value)}</p>
+      <div class="po-note"><small>Why Compass raised this</small><p>${escapeHtml(ev.rationale)}</p></div>
+      ${sdDocNote(c)}
+      ${sdDocFoot(c, "Awaiting approval — the instruction is issued only when a named planner approves")}
     </div>`;
   }
   const grades = { A: "Preferred partner", B: "On track", C: "Improvement needed", D: "Escalation level" };
@@ -3070,6 +3176,13 @@ function bindEvents() {
     if (tip) tip.hidden = true;
     app._pvaHoverIdx = null;
     drawPvaChart(selectedInventoryRow(), app.materialDetail);
+  });
+  on("#excess-chart", "mousemove", excessChartHover);
+  on("#excess-chart", "mouseleave", () => {
+    const tip = $("#excess-chart-tip");
+    if (tip) tip.hidden = true;
+    app._excessHoverIdx = null;
+    drawExcessChart(app._excessAlert);
   });
   $$('[data-rebalance-tab]').forEach((button) => button.addEventListener("click", () => { app.rebalanceTab = button.dataset.rebalanceTab; app.selectedRec = ""; renderRebalance(); }));
   on("#rebalance-search", "input", renderRebalance);

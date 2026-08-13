@@ -1246,6 +1246,20 @@ class SdActorBody(BaseModel):
     actor: str = "Buyer"
 
 
+@app.post("/api/supply/recs/{rec_id}/draft-case")
+def rec_draft_case(rec_id: str):
+    """Hand-off from the Rebalance Agent: document one recommendation in the
+    Supplier Desk — a PO draft for buys, a rebalance memo for moves/trims."""
+    conn = conn_()
+    try:
+        case_id = supplier_desk.draft_rec_case(conn, rec_id)
+        return {"case_id": case_id, "state": supplier_desk.state(conn)}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    finally:
+        conn.close()
+
+
 @app.post("/api/materials/{matnr}/po-case")
 def material_po_case(matnr: str):
     """One-click hand-off from the material workbench: open (or reuse) a

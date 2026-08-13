@@ -415,6 +415,80 @@ def draft_po_case(conn, matnr: str, today: date | None = None) -> str:
     return case_id
 
 
+def draft_rec_case(conn, rec_id: str, today: date | None = None) -> str:
+    """Hand-off from the Rebalance Agent: turn one open supply-plan
+    recommendation into a Supplier Desk case — a purchase order for buys, an
+    internal rebalance instruction (transfer/liquidation memo) otherwise."""
+    today = today or date.today()
+    ensure_table(conn)
+    rec = db.one(conn, "SELECT * FROM ZSPLAN WHERE REC_ID=?", (rec_id,))
+    if not rec:
+        raise ValueError(f"unknown recommendation {rec_id}")
+    if rec["RTYPE"] == "buy":
+        return draft_po_case(conn, rec["MATNR"], today)
+    # reuse the open memo already drafted for this recommendation
+    for r in db.rows(conn, "SELECT CASE_ID, EVIDENCE FROM ZSDCASE "
+                           "WHERE CTYPE='rebalance_memo' AND STATUS='detected'"):
+        if json.loads(r["EVIDENCE"] or "{}").get("rec_id") == rec_id:
+            return r["CASE_ID"]
+    matnr = rec["MATNR"]
+    mat_name = agent.maktx(conn, matnr)
+    transfer = rec["RTYPE"] == "transfer"
+    from_werks = rec["FROM_WERKS"] or ("1100" if transfer else "")
+    from_name = agent.PLANT_NAME.get(from_werks, from_werks)
+    recipient = (f"{from_name} · plant logistics" if transfer
+                 else "Inventory council · Chakan")
+    need_by = rec["NEED_BY"] or db.dats(today + timedelta(days=7))
+    days = (db.from_dats(need_by) - today).days
+    if transfer:
+        instruction = (f"Raise a stock transport order (UB) for "
+                       f"{rec['QTY']:,.0f} {rec['MEINS'] or 'ST'} of "
+                       f"{mat_name} from {from_name} to Chakan plant 1000, "
+                       f"arriving on or before {db.pretty(need_by)} "
+                       f"({rec['LEADTIME_DAYS'] or 3:.0f}-day internal transit).")
+        instr_field = field(instruction)
+    else:
+        instruction = (f"Trim {rec['QTY']:,.0f} {rec['MEINS'] or 'ST'} of open "
+                       f"supply on {mat_name} and release "
+                       f"₹{rec['VALUE_INR'] or 0:,.0f} of working capital — "
+                       f"defer, reduce or cancel the flagged schedule lines.")
+        instr_field = field(instruction, "review",
+                            "Disposition strategy is the inventory "
+                            "controller's judgment call — confirm the wording.")
+    case_id = _next_case_id(conn)
+    db.insert(conn, "ZSDCASE", {
+        "CASE_ID": case_id, "CTYPE": "rebalance_memo", "LIFNR": "",
+        "MATERIALS": json.dumps([matnr]),
+        "TITLE": (f"Stock transfer order · {mat_name} · {from_name} → Chakan"
+                  if transfer else f"Liquidation review · {mat_name}"),
+        "SEVERITY": "P1" if days <= 7 else "P2",
+        "EVIDENCE": json.dumps({
+            "rec_id": rec_id, "matnr": matnr, "mat_name": mat_name,
+            "rtype": rec["RTYPE"], "from_werks": from_werks,
+            "from_name": from_name, "to_name": "Chakan vehicle plant · 1000",
+            "qty": rec["QTY"], "meins": rec["MEINS"] or "ST",
+            "need_by": need_by, "order_by": rec["ORDER_BY"] or "",
+            "leadtime_days": rec["LEADTIME_DAYS"] or 0,
+            "value_inr": rec["VALUE_INR"] or 0,
+            "target_qty": rec["TARGET_QTY"] or 0,
+            "rationale": rec["RATIONALE"] or ""}),
+        "DRAFT": json.dumps({
+            "memo_kind": "transfer" if transfer else "liquidation",
+            "recipient_name": recipient,
+            "qty": field(float(rec["QTY"] or 0)),
+            "need_by": field(need_by),
+            "instruction": instr_field,
+            "total_value": rec["VALUE_INR"] or 0}),
+        "STATUS": "detected", "DOC": "", "BEFORE_IMAGE": "",
+        "VERIFIED": "", "VERIFY_NOTE": "", "REJECT_REASON": "",
+        "ACTOR": "", "CREATED_AT": agent.now_ts(),
+        "UPDATED_AT": agent.now_ts()})
+    agent.log(conn, "supplier-desk", "draft_memo",
+              detail=f"{case_id} drafted from rebalance rec {rec_id}")
+    conn.commit()
+    return case_id
+
+
 def scan(conn: sqlite3.Connection, today: date | None = None) -> dict:
     """Regenerate detected cases; approved/rejected/undone history is kept."""
     today = today or date.today()
@@ -492,6 +566,17 @@ def _render(conn, ctype: str, rec, draft: dict) -> str:
                 f"Amount: ₹{draft['claim_amount']['value']:,.0f}\n"
                 f"GR references: {refs}\n"
                 f"8D response due: {db.pretty(draft['eight_d_due']['value'])}")
+    if ctype == "rebalance_memo":
+        head = ("STOCK TRANSFER ORDER" if draft.get("memo_kind") == "transfer"
+                else "LIQUIDATION REVIEW")
+        return (f"{head} — {ev['mat_name']}\n"
+                f"To: {draft['recipient_name']}\n"
+                f"Quantity: {draft['qty']['value']:,.0f} {ev.get('meins', 'ST')}\n"
+                f"Need by: {db.pretty(draft['need_by']['value'])}\n"
+                f"Value: ₹{ev.get('value_inr', 0):,.0f}\n\n"
+                f"{draft['instruction']['value']}\n\n"
+                f"Why: {ev.get('rationale', '')}\n"
+                "— Compass, on behalf of supply planning")
     if ctype == "scorecard":
         return (f"SUPPLIER SCORECARD — {name} (last {ev['period_days']} days)\n"
                 f"Grade: {draft['grade']['value']}\n"
@@ -594,11 +679,12 @@ def undo(conn, case_id: str, actor: str) -> None:
 
 def public_case(conn, rec) -> dict:
     rec = dict(rec)
+    draft = json.loads(rec["DRAFT"] or "{}")
     return {
         "case_id": rec["CASE_ID"], "ctype": rec["CTYPE"],
         "lifnr": rec["LIFNR"],
         "lifnr_name": (agent.vendor_name(conn, rec["LIFNR"])
-                       if rec["LIFNR"] else ""),
+                       if rec["LIFNR"] else draft.get("recipient_name", "")),
         "materials": json.loads(rec["MATERIALS"] or "[]"),
         "title": rec["TITLE"], "severity": rec["SEVERITY"],
         "evidence": json.loads(rec["EVIDENCE"] or "{}"),
