@@ -2,17 +2,18 @@
 
 Compass is an AI-powered supply-chain control tower for a vehicle maker
 (Sahyadri Motors). It reads live SAP data — stock, purchase orders, BOMs,
-production orders, goods receipts, sales orders — and puts four AI agents on
+production orders, goods receipts, sales orders — and puts five AI agents on
 top of it. Each agent watches one part of the supply chain, explains what it
 found in plain language, and drafts the fix. **A named person always approves
 before anything touches the ERP**, and every write can be undone.
 
-The four agents work as a team:
+The five agents work as a team:
 
 ```
 Inventory Management ──┐
 Material Management  ──┤──►  raise situations  ──►  Outreach Desk drafts the
-Rebalance Agent      ──┘                            document, you approve it
+Rebalance Agent      ──┤                            document, you approve it
+Commitment Monitor   ──┘
 ```
 
 ---
@@ -67,7 +68,57 @@ and what will it cost us if it does?*
 - **Run AI review** — a live scan that diagnoses root causes (late vendor
   POs, wrong lead-time master data, stale safety stocks, stock sitting at the
   wrong plant, quality holds, MOQ gaps…), pegs each one to the sales orders
-  it endangers, and proposes governed actions with approval and undo.
+  it endangers, and proposes governed actions with approval and undo. The
+  review now runs **on screen**: a live overlay streams the agent's phases
+  (Monitoring → Diagnosing → Awaiting approval), types out its reasoning per
+  root cause, stacks the cause cards as they're found, and closes with a
+  **network brief** — an analyst's paragraph composed from the freshly
+  reviewed plan.
+- **AI in the Projection explorer** — the explorer is no longer just data:
+  - **✦ 7-day plan tab** (the default tab) — the agent pools every attention
+    item from every other tab and schedules it **worst-first,
+    soonest-first**: a day mixes covering shortages, approvals, buffer
+    updates, supplier follow-ups and rebalancing if that is what matters
+    next. Each task carries a P1–P3 severity pill, a named owner, a
+    one-click hand-off and what resolving it unlocks in rupees; each day's
+    headline states the **outcome if the day lands** ("Done well →
+    ₹2.8 Cr of committed sales protected, the drafted fixes go live").
+    Days are capped so the week stays workable; what doesn't fit is counted
+    honestly as next week's radar, and the closing "Re-run the AI review"
+    always anchors day 7.
+  - **Compass read on every row** — a **"✦ Why" button** on each material expands the
+    AI's one-line diagnosis written from that row's own numbers ("Stock runs
+    dry in 4 days, and the supplier's real 22-day lead time means a fresh PO
+    lands too late — expedite or transfer, don't reorder") plus the evidence
+    chips behind it: on-hand, burn, cover, buffer, the supplier's actual
+    lead time and on-time record, the deepest projected dip.
+  - **Run-out risk tab** carries the Monte Carlo **line-stop odds** column
+    (probability % + severity tag), sorts by severity band then run-out
+    date, and adds an **AI disposition** per row — track the inbound,
+    approve the drafted PO, pull the transfer, or expedite when a fresh
+    order would land too late.
+  - **Coverage tab** carries an **AI disposition** per material — trim /
+    raise / set the buffer to the optimizer's target, with "Queue governed
+    update" wired straight into the approval queue.
+  - **Overstock tab** carries an **AI disposition** per position — trim open
+    supply, pause replenishment, work the stock down, markdown or write-off
+    review — each with the reasoning and the rupee effect.
+- **Whole-board AI check** — "Compass's take on the whole board" sits above
+  the explorer and **runs itself on page load**: it scores the network 0–100
+  across four legs (supply
+  reliability, revenue exposure, buffer discipline, capital efficiency) with
+  graded bars, writes the agent's verdict as a streamed narrative, and names
+  the **top three do-today actions**, each a one-click hand-off to the agent
+  that fixes it.
+- **The engines behind the columns** — computed locally, deterministic and
+  reproducible, no data leaves the machine: a **Monte Carlo line-stop
+  simulation** (250 seeded runs per material; receipts jittered by the
+  supplier's actual lead-time deviations, demand by its observed
+  variability) powers the odds column and the copilot's risk answers, and a
+  **service-level safety-stock optimizer** (King's formula; A 99% · B 95% ·
+  C 90% by ABC class) powers the coverage dispositions — every buffer
+  change flows as a `fix_safety_stock` action through the approval queue
+  with before-image undo.
 
 ### How it helps SCM
 It replaces the morning spreadsheet hunt. Instead of scanning MRP exception
@@ -214,6 +265,49 @@ clean audit trail of who approved what and why.
 
 ---
 
+## Agent 05 · Commitment Monitor — the promise watchtower
+
+### What it is for
+A supply chain runs on promises: the delivery date a supplier confirmed, the
+finish date the shop floor committed to. This agent treats every one as a
+**commitment to be watched**, scores it against the promiser's own track
+record, and predicts the breach *before* the due date arrives — not after.
+
+### What it showcases
+- **The commitment ledger** — every open promise in the network (supplier
+  schedule lines and production-order lines together), each with its promised
+  date, a **predicted landing date** computed from the promiser's actual
+  delivery history, the open value riding on it, and a status: broken →
+  breach predicted → drifting → on track. Tabs split supplier and production
+  promises; search covers material, order and counterparty.
+- **Breach radar** — the attention list: promises already broken plus those
+  whose predicted arrival lands **after the day production runs out** of the
+  material. A slip the plan absorbs is noise; one that starves a line is a
+  flagged breach with the buffer (or deficit) in days on the row.
+- **Predictive scoring** — the predicted slip is the supplier's chance of
+  being late times their typical lateness when late, from goods-receipt
+  history against confirmed schedule-line dates; confidence reflects sample
+  size. Production promises are scored the same way from shop-floor
+  completion history per plant.
+- **Reliability scoreboard** — promise-kept % per supplier with the trend
+  (improving / steady / slipping from the two halves of their history),
+  typical slip when late, receipts on record, and the value currently riding
+  on each vendor.
+- **Pre-emptive hand-off** — one click drafts a delivery-confirmation /
+  recovery letter in the Outreach Desk for a predicted breach, with the track
+  record cited as evidence and the requested date set to the day production
+  needs the parts. Same governance as everything else: named approval,
+  nothing dispatched on its own.
+
+### How it helps SCM
+It ends the past-due surprise. Expediting starts when the evidence says a
+promise will slip — days or weeks before the due date — and supplier
+conversations shift from anecdotes ("you're always late") to receipts ("25%
+kept on time over your last 12 deliveries"). Chasing becomes early,
+evidence-backed, and rare.
+
+---
+
 ## The workspace around the agents
 
 - **Resolution Hub** — a shared kanban where agent-raised actions and peer
@@ -224,7 +318,15 @@ clean audit trail of who approved what and why.
   plan: the stories of the day, per audience, with every number pulled from
   that morning's data.
 - **Ask Compass** — a copilot drawer on every page for questions like "what's
-  blocking the Trekker line?" or "which supplier is slipping?".
+  blocking the Trekker line?" or "which supplier is slipping?". **Point &
+  ask**: double-click anything the board knows — a material row, a KPI tile,
+  a 7-day-plan task — and Compass locks onto it: the element highlights, a
+  focus chip appears in the drawer, and every question is answered about
+  that thing (its risk, its supplier record, its buffer, its fix), with the
+  suggestion chips switching to match. The **⌖ Select button** turns on
+  selection mode: single-click several items, hit Enter, and Compass opens
+  with all of them focused for side-by-side comparison. One click on a
+  chip's × (or Clear all) widens back to the whole network.
 - **Dataset page** — full transparency into the synthetic SAP dataset behind
   the demo: 25+ real SAP tables (MARA, MARC, MDKP/MDTB, EKKO/EKPO/EKET/EKBE,
   MAST/STPO, AFKO/AFPO, VBAK/VBAP…), deterministic and reproducible, so every

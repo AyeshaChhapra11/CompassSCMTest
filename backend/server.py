@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import agent, db, generate_dataset, mrp_engine, supplier_desk, supply_planner
+from . import agent, commitment_monitor, db, generate_dataset, inventory_ai, mrp_engine, supplier_desk, supply_planner
 from .sap_schema import DELKZ_TEXT, TABLES
 
 app = FastAPI(title="Compass Automotive Material Risk Agent")
@@ -115,6 +115,7 @@ def bootstrap():
                 "kpis": kpis, "materials": _materials(conn),
                 "dashboard": _dashboard(conn), "inventory": inventory_state,
                 "supply": supply_state,
+                "commitments": commitment_monitor.summary(conn),
                 "control": _control_tower(conn, inventory_state, supply_state)}
     finally:
         conn.close()
@@ -125,6 +126,92 @@ def inventory():
     conn = conn_()
     try:
         return _inventory(conn)
+    finally:
+        conn.close()
+
+
+# ------------------------------------------------- AI intelligence layer
+
+@app.get("/api/inventory/risk")
+def inventory_risk():
+    """Monte Carlo line-stop risk for every material with demand."""
+    conn = conn_()
+    try:
+        return inventory_ai.stockout_risk(conn, _inventory(conn)["rows"])
+    finally:
+        conn.close()
+
+
+@app.get("/api/inventory/safety")
+def inventory_safety():
+    """Service-level safety-stock recommendations vs the maintained settings."""
+    conn = conn_()
+    try:
+        return inventory_ai.safety_recommendations(conn, _inventory(conn)["rows"])
+    finally:
+        conn.close()
+
+
+class SafetyQueueBody(BaseModel):
+    new_eisbe: float
+
+
+@app.post("/api/inventory/safety/{matnr}/queue")
+def inventory_safety_queue(matnr: str, body: SafetyQueueBody):
+    """Turn one optimizer recommendation into a governed pending action."""
+    conn = conn_()
+    try:
+        try:
+            return inventory_ai.queue_safety_action(conn, matnr, body.new_eisbe)
+        except ValueError as e:
+            raise HTTPException(404, str(e))
+    finally:
+        conn.close()
+
+
+@app.get("/api/inventory/verdict")
+def inventory_verdict():
+    """Whole-board AI check: score, subscores, verdict narrative, top actions."""
+    conn = conn_()
+    try:
+        inv = _inventory(conn)
+        risk = inventory_ai.stockout_risk(conn, inv["rows"])
+        safety = inventory_ai.safety_recommendations(conn, inv["rows"])
+        return inventory_ai.network_verdict(conn, inv, risk, safety)
+    finally:
+        conn.close()
+
+
+@app.get("/api/inventory/plan")
+def inventory_plan():
+    """The agent's 7-day work plan: every attention item, sequenced."""
+    conn = conn_()
+    try:
+        inv = _inventory(conn)
+        risk = inventory_ai.stockout_risk(conn, inv["rows"])
+        safety = inventory_ai.safety_recommendations(conn, inv["rows"])
+        verdict = inventory_ai.network_verdict(conn, inv, risk, safety)
+        return inventory_ai.work_plan(conn, inv, risk, safety, verdict)
+    finally:
+        conn.close()
+
+
+class WhatIfBody(BaseModel):
+    vendor: str = ""
+    slip_days: int = 0
+    demand_pct: float = 0
+    safety_pct: float = 0
+
+
+@app.post("/api/inventory/whatif")
+def inventory_whatif(body: WhatIfBody):
+    """Scenario run: perturb, re-plan in memory, summarize, roll back."""
+    conn = conn_()
+    try:
+        return inventory_ai.what_if(conn, vendor=body.vendor,
+                                    slip_days=body.slip_days,
+                                    demand_pct=body.demand_pct,
+                                    safety_pct=body.safety_pct)
     finally:
         conn.close()
 
@@ -417,6 +504,7 @@ def _inventory(conn) -> dict:
             key = f"{s['vbeln']}/{s['posnr']}"
             sales_seen[key] = max(sales_seen.get(key, 0.0), s["value"] or 0.0)
         row.update(impact)
+        row.update(inventory_ai.row_insight(row))
         if row["line_stop_days"] is not None:
             first_stop = (row["line_stop_days"] if first_stop is None
                           else min(first_stop, row["line_stop_days"]))
@@ -1274,6 +1362,30 @@ def material_po_case(matnr: str):
         conn.close()
 
 
+@app.get("/api/commitments/state")
+def commitments_state():
+    """Agent 05 · Commitment Monitor: ledger, breach radar and scoreboard."""
+    conn = conn_()
+    try:
+        return commitment_monitor.state(conn)
+    finally:
+        conn.close()
+
+
+@app.post("/api/commitments/{ebeln}/{ebelp}/case")
+def commitment_case(ebeln: str, ebelp: str):
+    """One-click hand-off: pre-emptive delivery-recovery case in the
+    Outreach Desk for a schedule line the agent predicts will break."""
+    conn = conn_()
+    try:
+        case_id = commitment_monitor.draft_breach_case(conn, ebeln, ebelp)
+        return {"case_id": case_id, "state": supplier_desk.state(conn)}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    finally:
+        conn.close()
+
+
 @app.get("/api/supplier-desk/state")
 def sd_state():
     conn = conn_()
@@ -1463,6 +1575,7 @@ def scan_stream():
             summary = supply_planner.generate_plan(conn)
             yield f"data: {json.dumps({'type': 'supply', 'summary': summary, **supply_planner.state(conn)})}\n\n"
             yield f"data: {json.dumps({'type': 'kpi', 'kpis': _kpis(conn)})}\n\n"
+            yield f"data: {json.dumps({'type': 'brief', 'text': _network_brief(conn)})}\n\n"
         except GeneratorExit:
             # client disconnected mid-stream (tab closed / navigation): finish
             # the scan cycle anyway so the board is never left half-written
@@ -1475,6 +1588,43 @@ def scan_stream():
     return StreamingResponse(gen(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache",
                                       "X-Accel-Buffering": "no"})
+
+
+def _network_brief(conn) -> str:
+    """Morning network brief for the review overlay: an analyst's paragraph
+    composed from the freshly-reviewed plan (every number is live)."""
+    inv = _inventory(conn)
+    t, li = inv["today"], inv["line_impact"]
+    pieces = [f"I reviewed all {t['total_parts']} materials against today's "
+              f"build plan: {t['healthy_parts']} are healthy, "
+              f"{t['attention_parts']} need attention"
+              + (f" and {t['critical_parts']} can run short." if t["critical_parts"]
+                 else ".")]
+    if li["days_to_line_stop"] is not None:
+        when = ("today" if li["days_to_line_stop"] == 0
+                else f"in {li['days_to_line_stop']} day"
+                     f"{'s' if li['days_to_line_stop'] != 1 else ''}")
+        pieces.append(f"Left alone, the first build line stops {when}, with "
+                      f"₹{li['revenue_blocked']:,.0f} of committed sales blocked "
+                      f"across {li['sales_lines']} order lines.")
+    else:
+        pieces.append("No build line stops inside the 60-day horizon.")
+    worst = next((r for r in inv["rows"] if r["status"] in
+                  ("critical", "below_safety")), None)
+    if worst:
+        pieces.append(f"The sharpest risk is {worst['name']}"
+                      + (": an inbound shipment already covers the dip, so no "
+                         "expedite is needed." if worst["asn_covered"] else
+                         f" — projected to breach in "
+                         f"{worst['risk_shortfall_days'] if worst['risk_shortfall_days'] is not None else worst['risk_buffer_days']} "
+                         f"day(s); the fix is drafted."))
+    if t["open_actions"]:
+        pieces.append(f"{t['open_actions']} governed action"
+                      f"{'s are' if t['open_actions'] != 1 else ' is'} waiting for "
+                      "a named approver — nothing executes without you.")
+    else:
+        pieces.append("No SAP writes are pending; the board is clean.")
+    return " ".join(pieces)
 
 
 # ---------------------------------------------------------------- fix preview
@@ -2192,6 +2342,272 @@ def set_config(body: ConfigBody):
 
 class ChatBody(BaseModel):
     text: str
+    context: dict | list | None = None
+
+
+def _focus_answer(conn, matnr: str, text: str) -> dict | None:
+    """Copilot answers scoped to one double-clicked material row."""
+    inv = _inventory(conn)
+    row = next((r for r in inv["rows"] if r["matnr"] == matnr), None)
+    if not row:
+        return None
+    name, lt = row["name"], row.get("lead_time") or {}
+    spark = {"type": "spark", "title": f"{name} · projected balance, next 60 days",
+             "points": row.get("projection") or [], "safety": row.get("safety") or 0}
+    facts = "\n".join(f"• {f['label']}: {f['value']}"
+                      for f in (row.get("ai_why") or [])[:8])
+
+    if any(k in text for k in ("why", "reason", "flag", "explain")):
+        return {"reply": f"{name} — my read:\n{row.get('ai_read', '')}\n\n"
+                         f"The evidence behind it:\n{facts}",
+                "route": "material", "matnr": matnr}
+    if any(k in text for k in ("risk", "odds", "chance", "probab", "stop")):
+        r = inventory_ai.single_material_risk(conn, matnr)
+        if not r:
+            return {"reply": f"{name} carries no demand inside the 60-day horizon, "
+                             "so there is no line-stop exposure to score.",
+                    "route": "material", "matnr": matnr}
+        window = (f"The run-out lands around {db.pretty(r['p50'])} "
+                  f"(P10 {db.pretty(r['p10'])} · P90 {db.pretty(r['p90'])})."
+                  if r["p50"] else "Most simulated futures hold through the horizon.")
+        return {"reply": f"Across {r['sims']} simulated futures, {name} hits a line "
+                         f"stop in {r['p']:.0f}% of them — {r['band']}. {window} "
+                         f"What drives it: {', '.join(r['drivers']).lower()}. "
+                         f"Confidence {r['confidence']} from the receipt history.",
+                "route": "material", "matnr": matnr, "viz": spark}
+    if any(k in text for k in ("supplier", "vendor", "lead", "reliab", "on-time",
+                               "on time", "record")):
+        if not lt:
+            return {"reply": f"{name} is built in-house — supplier reliability doesn't "
+                             "apply; its promises live with the shop floor in the "
+                             "Commitment Monitor.", "route": "material", "matnr": matnr}
+        return {"reply": f"{lt.get('supplier', 'The supplier')} supplies {name}: "
+                         f"{lt.get('actual_days', 0):.0f}-day actual lead time against "
+                         f"{lt.get('master_days', 0):.0f} in SAP, "
+                         f"{lt.get('on_time_rate') if lt.get('on_time_rate') is not None else '—'}% "
+                         f"on-time over {lt.get('receipts', 0)} receipts. "
+                         f"{lt.get('recommendation', '')}",
+                "route": "material", "matnr": matnr}
+    if any(k in text for k in ("fix", "should", "action", "recommend", "next step")):
+        supply_planner.ensure_table(conn)
+        rec = next((r for r in supply_planner.state(conn)["recs"]
+                    if r["matnr"] == matnr and r["status"] == "open"), None)
+        if rec:
+            kind = {"buy": "a purchase order", "transfer": "a stock transfer",
+                    "reduce": "a supply reduction"}.get(rec["rtype"], "an action")
+            return {"reply": f"The fix is already drafted: {kind} for "
+                             f"{rec['qty']:,.0f} {rec['meins']} worth ₹{rec['value_inr']:,.0f}. "
+                             f"{rec['rationale']} It waits on {rec['approver']} — "
+                             "nothing executes without the approval.",
+                    "route": "rebalance" if rec["rtype"] != "buy" else "material",
+                    "matnr": matnr}
+        return {"reply": f"{name}: {row.get('ai_read', 'nothing urgent on the board.')} "
+                         "Open it in the Material agent and I'll draft whatever the "
+                         "plan needs.", "route": "material", "matnr": matnr}
+    if any(k in text for k in ("safety", "buffer", "eisbe")):
+        s = inventory_ai.safety_recommendations(conn, [row])
+        if not s["rows"]:
+            return {"reply": f"{name} is an in-house part — its buffer belongs to "
+                             "production planning, not the purchased-material optimizer.",
+                    "route": "material", "matnr": matnr}
+        x = s["rows"][0]
+        return {"reply": f"Buffer check for {name}: maintained {x['current']:,.0f}, "
+                         f"the optimizer says {x['recommended']:,.0f} at "
+                         f"{x['service_level']} service ({x['verdict'].replace('_', ' ')}). "
+                         f"{x['why']} One governed update closes it — the master-data "
+                         "owner approves.", "route": "material", "matnr": matnr}
+    if any(k in text for k in ("cover", "runway", "projection", "run out", "runout",
+                               "when", "days", "plan")):
+        return {"reply": f"{name} holds {row['stock']:,.0f} {row.get('meins', '')} "
+                         f"({row['cover_days'] if row['cover_days'] is not None else '∞'} "
+                         f"days of cover). Over 60 days: {row['demand']:,.0f} demanded, "
+                         f"{row['incoming']:,.0f} inbound, deepest projected point "
+                         f"{row['min_projected']:,.0f}.",
+                "route": "material", "matnr": matnr, "viz": spark}
+    if any(k in text for k in ("revenue", "impact", "cost", "value")):
+        if row.get("revenue_blocked"):
+            return {"reply": f"{name} starves {row.get('lines_affected', 0)} build "
+                             f"line(s), with ₹{row['revenue_blocked']:,.0f} of committed "
+                             f"sales blocked behind them"
+                             + (f" — first stop in {row['line_stop_days']} day(s)."
+                                if row.get("line_stop_days") is not None else "."),
+                    "route": "material", "matnr": matnr}
+        return {"reply": f"No committed sales revenue sits behind {name} right now — "
+                         f"its stock is worth ₹{row.get('value', 0):,.0f} at standard price.",
+                "route": "material", "matnr": matnr}
+    # default: the focused overview (also serves the __focus__ intro)
+    return {"reply": f"Locked on {name} — {statusline(row)} {row.get('ai_read', '')} "
+                     "Ask me why, the line-stop risk, the supplier record, the buffer, "
+                     "or the fix. Clear the focus chip to ask about the whole network.",
+            "route": "material", "matnr": matnr, "viz": spark}
+
+
+def statusline(row: dict) -> str:
+    label = {"critical": "flagged stock-out risk", "below_safety": "below its safety buffer",
+             "supply_late": "waiting on late supply", "excess": "sitting in excess",
+             "healthy": "healthy"}.get(row.get("status"), row.get("status", ""))
+    return f"{label}, ABC class {row.get('abc', '?')}."
+
+
+_SEV = {"critical": 0, "below_safety": 1, "supply_late": 2, "excess": 3, "healthy": 4}
+
+
+def _multi_focus_answer(conn, matnrs: list[str], text: str) -> dict | None:
+    """Comparative copilot answers across several double-clicked materials."""
+    inv = _inventory(conn)
+    rows = [r for r in inv["rows"] if r["matnr"] in set(matnrs)]
+    if len(rows) < 2:
+        return _focus_answer(conn, rows[0]["matnr"], text) if rows else None
+    rows.sort(key=lambda r: (_SEV.get(r["status"], 9),
+                             r.get("line_stop_days") if r.get("line_stop_days") is not None else 99,
+                             -(r.get("revenue_blocked") or 0)))
+    names = ", ".join(r["name"] for r in rows)
+
+    if any(k in text for k in ("risk", "odds", "chance", "probab")):
+        scored = [(r, inventory_ai.single_material_risk(conn, r["matnr"])) for r in rows]
+        scored.sort(key=lambda pair: -(pair[1]["p"] if pair[1] else -1))
+        lines = [f"• {r['name']} — " + (f"{s['p']:.0f}% line-stop odds ({s['band']}), "
+                 f"run-out around {db.pretty(s['p50']) or 'beyond the horizon'}"
+                 if s else "no demand in the horizon, nothing to score")
+                 for r, s in scored]
+        top = scored[0][0]
+        return {"reply": "Line-stop odds, worst first:\n" + "\n".join(lines) +
+                         f"\n{top['name']} is the one to move on first.",
+                "route": "material", "matnr": top["matnr"],
+                "viz": {"type": "bars", "format": "num", "title": "Line-stop odds (%)",
+                        "items": [{"label": r["name"], "value": round(s["p"]) if s else 0,
+                                   "tone": "danger" if s and s["p"] >= 70 else ""}
+                                  for r, s in scored]}}
+    if any(k in text for k in ("supplier", "vendor", "lead", "reliab", "on time", "on-time")):
+        lines = []
+        for r in rows:
+            lt = r.get("lead_time") or {}
+            lines.append(f"• {r['name']} — " + (
+                f"{lt['supplier']}: {lt.get('actual_days', 0):.0f}d actual vs "
+                f"{lt.get('master_days', 0):.0f}d planned, "
+                f"{lt.get('on_time_rate', 0):.0f}% on-time over {lt.get('receipts', 0)} receipts"
+                if lt.get("actual_days") is not None else "built in-house / no receipt history"))
+        return {"reply": "Supplier records side by side:\n" + "\n".join(lines)}
+    if any(k in text for k in ("safety", "buffer", "eisbe")):
+        s = inventory_ai.safety_recommendations(conn, rows)
+        if not s["rows"]:
+            return {"reply": "None of the selected materials is purchased — buffers for "
+                             "in-house parts live with production planning."}
+        lines = [f"• {x['name']} — set {x['current']:,.0f}, needs {x['recommended']:,.0f} "
+                 f"at {x['service_level']} service ({x['verdict'].replace('_', ' ')})"
+                 for x in s["rows"]]
+        return {"reply": "Buffer check across the selection:\n" + "\n".join(lines) +
+                         "\nEach fix is one governed update from the safety-stock optimizer."}
+    if any(k in text for k in ("why", "reason", "flag", "explain")):
+        lines = [f"• {r['name']}: {r.get('ai_read', '')}" for r in rows]
+        return {"reply": "My read on each:\n" + "\n".join(lines)}
+    if any(k in text for k in ("fix", "should", "first", "order", "priorit", "which",
+                               "compare", "worse", "tackle")):
+        lines = []
+        for i, r in enumerate(rows, start=1):
+            why = (f"stops a line in {r['line_stop_days']} day(s)"
+                   if r.get("line_stop_days") is not None else
+                   f"₹{r['revenue_blocked']:,.0f} blocked" if r.get("revenue_blocked") else
+                   statusline(r)[:-1])
+            lines.append(f"{i}. {r['name']} — {why}")
+        return {"reply": "Tackle them in this order:\n" + "\n".join(lines) +
+                         "\nSeverity first, then whoever hurts soonest, then the money at stake — "
+                         "the same rule the board sorts by.",
+                "route": "material", "matnr": rows[0]["matnr"]}
+    # default / __focus__: the comparison overview
+    scored = {r["matnr"]: inventory_ai.single_material_risk(conn, r["matnr"]) for r in rows}
+    lines = []
+    for r in rows:
+        s = scored.get(r["matnr"])
+        bits = [statusline(r)[:-1],
+                f"{r['cover_days'] if r['cover_days'] is not None else '∞'}d cover"]
+        if s:
+            bits.append(f"{s['p']:.0f}% line-stop odds")
+        if r.get("revenue_blocked"):
+            bits.append(f"₹{r['revenue_blocked']:,.0f} blocked")
+        lines.append(f"• {r['name']} — " + ", ".join(bits))
+    return {"reply": f"Locked on {len(rows)} materials ({names}):\n" + "\n".join(lines) +
+                     "\nAsk me to compare risk, suppliers, buffers, the fixes — or which "
+                     "to tackle first.",
+            "viz": {"type": "bars", "format": "num", "title": "Line-stop odds (%)",
+                    "items": [{"label": r["name"],
+                               "value": round(scored[r["matnr"]]["p"]) if scored.get(r["matnr"]) else 0,
+                               "tone": "danger" if scored.get(r["matnr"]) and scored[r["matnr"]]["p"] >= 70 else ""}
+                              for r in rows]}}
+
+
+def _metric_answer(conn, label: str, value: str, text: str) -> dict | None:
+    """Copilot answers for a double-clicked KPI tile: what the number is,
+    where it comes from, and what to do with it."""
+    key = (label or "").strip().lower()
+    if not key:
+        return None
+    inv = _inventory(conn)
+    t, li = inv["today"], inv["line_impact"]
+    lead = f"{label} reads {value}. " if value else f"{label}: "
+    if "line stop" in key:
+        reply = (f"It's the day the first build line starves if nothing changes — "
+                 f"currently {li['days_to_line_stop']} day(s) out, from pegging every "
+                 f"uncovered demand up the BOM to the vehicles it feeds. Work the "
+                 f"7-day plan's day-1 tasks to push it out."
+                 if li.get("days_to_line_stop") is not None else
+                 "No build line stops inside the 60-day horizon right now.")
+    elif "lines affected" in key or "build lines" in key:
+        reply = (f"{li.get('lines_affected', 0)} production and sales lines currently "
+                 f"starve on short materials — traced through BOM pegging, so a line is "
+                 "counted once no matter how many parts it's missing.")
+    elif "revenue" in key:
+        reply = (f"₹{li.get('revenue_blocked', 0):,.0f} of committed sales orders sit "
+                 f"behind the projected shortages across {li.get('sales_lines', 0)} "
+                 "order lines — deduplicated, so a vehicle is never counted twice. "
+                 "Clearing the day-1 tasks in the 7-day plan releases it.")
+    elif "units in network" in key or "materials tracked" in key or "network cover" in key:
+        reply = (f"The board watches {t['total_parts']} materials: {t['healthy_parts']} "
+                 f"healthy, {t['attention_parts']} flagged, stock worth "
+                 f"₹{t['stock_value']:,.0f} on hand. Every figure comes from the live "
+                 "MRP tables — nothing is cached from yesterday.")
+    elif "high-risk" in key or "expected stock-out" in key or "on watch" in key \
+            or "stock-outs averted" in key or "at stake" in key:
+        reply = ("It comes from the Monte Carlo engine: 250 simulated futures per "
+                 "material, receipt dates jittered by each supplier's real lead-time "
+                 "record, demand by its observed variability. ≥40% line-stop odds "
+                 "counts as high-risk; the expected count is the sum of probabilities.")
+    elif "cash releas" in key or "buffer gap" in key or "no buffer" in key \
+            or "well set" in key or "buffers set right" in key or "buffer discipline" in key:
+        s = inventory_ai.safety_recommendations(conn, inv["rows"])["summary"]
+        reply = (f"The optimizer sizes every buffer from measured demand and lead-time "
+                 f"variability: {s['gaps']} are set too thin, {s['no_buffer']} run with "
+                 f"none at all, and ₹{s['cash_releasable']:,.0f} is parked in over-set "
+                 "buffers. Each fix is one governed update with undo.")
+    elif "supply reliability" in key:
+        c = inv["lead_times"]["counts"]
+        reply = (f"Scored from goods-receipt history: {c.get('at_risk', 0)} suppliers "
+                 f"at risk and {c.get('watch', 0)} on watch of "
+                 f"{inv['lead_times']['tracked']} tracked. It improves only when "
+                 "promises are kept — start with the day-5 recovery conversations.")
+    elif "capital efficiency" in key or "overstock" in key or "cash parked" in key:
+        parked = sum(r.get("value") or 0 for r in inv["rows"] if r["status"] == "excess")
+        reply = (f"₹{parked:,.0f} sits in stock above plan targets, against "
+                 f"₹{t['stock_value']:,.0f} on hand overall. The Rebalance Agent holds "
+                 "the move/trim/liquidate plan for every position.")
+    elif "network health" in key or "the week lands" in key:
+        reply = ("A weighted blend of the four legs — reliability 30%, exposure 25%, "
+                 "buffer discipline 25%, capital 20% — recomputed from the live plan "
+                 "on every check. The 7-day plan is sequenced to move exactly these.")
+    elif "recoverable shortage" in key or "protect" in key:
+        reply = ("Shortage units the agent can still recover before they stop a line, "
+                 "and the committed revenue protected by acting — both from pegging "
+                 "the current MRP exceptions to sales orders.")
+    elif "cancellable" in key or "recall" in key:
+        reply = ("Open purchase orders no demand actually needs inside the horizon — "
+                 "cancelling them recalls committed spend without touching any target. "
+                 "The Rebalance Agent lists each one with its release value.")
+    else:
+        reply = (f"{value + ' — ' if value else ''}this figure is computed live from "
+                 "the SAP tables behind the board; every number traces to a row. "
+                 "Ask a follow-up, or clear the focus chip to widen back out.")
+        return {"reply": lead + reply if value else label + ": " + reply}
+    return {"reply": lead + reply}
 
 
 @app.post("/api/chat")
@@ -2204,6 +2620,30 @@ def chat(body: ChatBody):
                     "review", "run review"):
             return {"reply": "On it — reviewing every material against the "
                              "current build plan now…", "trigger_scan": True}
+        raw = body.context
+        ctx_list = [c for c in (raw if isinstance(raw, list) else [raw]) if c] if raw else []
+        mat_ids = [c["matnr"] for c in ctx_list
+                   if c.get("kind") == "material" and c.get("matnr")]
+        metric_ctxs = [c for c in ctx_list
+                       if c.get("kind") in ("metric", "task") and c.get("label")]
+        focused = None
+        if len(mat_ids) >= 2:
+            focused = _multi_focus_answer(conn, mat_ids, text)
+        elif len(mat_ids) == 1:
+            focused = _focus_answer(conn, mat_ids[0], text)
+        elif len(metric_ctxs) == 1:
+            focused = _metric_answer(conn, metric_ctxs[0]["label"],
+                                     metric_ctxs[0].get("value") or "", text)
+        elif metric_ctxs:
+            parts = []
+            for c in metric_ctxs[:4]:
+                a = _metric_answer(conn, c["label"], c.get("value") or "", text)
+                if a:
+                    parts.append(a["reply"])
+            if parts:
+                focused = {"reply": "\n\n".join(parts)}
+        if focused:
+            return focused
         if text.startswith("explain"):
             cid = text.split()[-1].upper()
             c = agent.public_cause(conn, cid)

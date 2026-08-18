@@ -8,9 +8,22 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23e85a30'/%3E%3Ctext x='16' y='22' font-family='Arial' font-size='17' font-weight='800' fill='white' text-anchor='middle'%3EC%3C/text%3E%3C/svg%3E">
   <link rel="preconnect" href="https://api.fontshare.com">
   <link href="https://api.fontshare.com/v2/css?f[]=satoshi@400,500,600,700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/styles.css?v=29">
+  <link rel="stylesheet" href="/static/styles.css?v=43">
 </head>
 <body>
+  <div class="boot-loader" id="boot-loader" aria-live="polite" aria-label="Compass is preparing the board">
+    <div class="bl-inner">
+      <div class="bl-mark"><span class="bl-rings"><i></i><i></i><i></i></span><b>C</b></div>
+      <h2>Waking the agents</h2>
+      <p class="bl-tick" id="bl-tick">Connecting to the SAP tables…</p>
+      <div class="bl-steps">
+        <div class="bl-step" id="bl-step-data"><i class="bl-spin"></i><div><strong>Reading the live SAP plan</strong><small>stock · purchase orders · BOMs · sales — 25+ tables, row by row</small></div></div>
+        <div class="bl-step" id="bl-step-verdict"><i class="bl-spin"></i><div><strong>Scoring the network</strong><small>250 simulated futures per material · four health legs · the verdict</small></div></div>
+        <div class="bl-step" id="bl-step-plan"><i class="bl-spin"></i><div><strong>Sequencing the 7-day plan</strong><small>severity first · soonest first · a named owner on every task</small></div></div>
+      </div>
+      <div class="bl-bar"><i id="bl-bar-fill"></i></div>
+    </div>
+  </div>
   <div class="app-shell">
     <aside class="sidebar" aria-label="Primary navigation">
       <button class="brand" data-route="inventory" aria-label="Compass home">
@@ -20,11 +33,14 @@
       <button class="sidebar-collapse" id="sidebar-collapse" aria-label="Close side panel" title="Close side panel">«</button>
 
       <nav class="nav-list">
+        <p class="nav-label">Home</p>
+        <button class="nav-item active" data-route="hub"><span class="nav-icon">✦</span><span>Agent Hub</span></button>
         <p class="nav-label">Agents</p>
-        <button class="nav-item active" data-route="inventory"><span class="nav-icon">⌁</span><span>Inventory Management</span><small id="nav-risk-count">—</small></button>
+        <button class="nav-item" data-route="inventory"><span class="nav-icon">⌁</span><span>Inventory Management</span><small id="nav-risk-count">—</small></button>
         <button class="nav-item" data-route="material"><span class="nav-icon">▦</span><span>Material Management</span></button>
         <button class="nav-item" data-route="rebalance"><span class="nav-icon">⇄</span><span>Rebalance Agent</span><small id="nav-move-count">—</small></button>
         <button class="nav-item" data-route="supplier"><span class="nav-icon">✉</span><span>Outreach Desk</span><small id="nav-case-count">—</small></button>
+        <button class="nav-item" data-route="commitment"><span class="nav-icon">◷</span><span>Commitment Monitor</span><small id="nav-commit-count">—</small></button>
         <p class="nav-label workspace-label">Workspace</p>
         <button class="nav-item" data-route="resolution"><span class="nav-icon">✓</span><span>Resolution Hub</span><small id="nav-work-count">—</small></button>
         <button class="nav-item" data-route="digest"><span class="nav-icon">☉</span><span>Daily Digest</span></button>
@@ -40,12 +56,13 @@
       <header class="topbar">
         <div>
           <button class="mobile-menu" id="mobile-menu" aria-label="Open navigation">☰</button>
-          <p class="crumb" id="page-crumb">Agent 01 · Inventory Management</p>
-          <h1 id="page-title">Network control tower</h1>
+          <p class="crumb" id="page-crumb">Compass · Home</p>
+          <h1 id="page-title">Agent Hub</h1>
         </div>
         <div class="top-actions">
           <span class="agent-ticker" id="agent-ticker"><i class="tick-dot"></i><em id="agent-ticker-text">Agent warming up…</em></span>
           <span class="data-pill"><i></i> SAP data synced <b id="as-of">—</b></span>
+          <button class="outline-button dataset-button" data-route="agents" title="Meet the agents — what each one unlocks"><span>✦</span> Agents</button>
           <button class="outline-button dataset-button" data-route="dataset" title="What's inside the synthetic SAP dataset"><span>▤</span> Dataset</button>
           <button class="icon-button" aria-label="Search">⌕</button>
           <button class="icon-button notification" data-route="resolution" aria-label="Open resolution hub">♢<b id="top-work-count">0</b></button>
@@ -54,7 +71,24 @@
       </header>
 
       <div class="page-stack">
-        <section class="page active" id="page-inventory" data-page="inventory">
+        <section class="page active" id="page-hub" data-page="hub">
+          <div class="hub-hero">
+            <p class="hub-kicker">AI-powered supply-chain intelligence</p>
+            <h2>Your supply chain,<br>staffed by agents.</h2>
+            <p class="hub-sub">Five specialists and a shared workspace — each one reads the live SAP plan, works its own beat, and answers in plain English. Nothing touches the ERP without a named approval.</p>
+            <div class="hub-chips">
+              <span>✦ Ask in plain English</span>
+              <span>✦ Answers from the live plan</span>
+              <span>✦ Governed — you approve</span>
+            </div>
+          </div>
+          <div class="hub-divider"><small>All agents</small><b>5</b><i></i></div>
+          <div class="hub-grid" id="hub-agents"></div>
+          <div class="hub-divider"><small>The workspace</small><b>4</b><i></i></div>
+          <div class="hub-grid" id="hub-workspace"></div>
+        </section>
+
+        <section class="page" id="page-inventory" data-page="inventory">
           <div class="section-heading intro-heading">
             <div><span class="section-index">01</span><div><h2>Network pulse</h2><p>Every material, site, and supplier the agent is tracking — one heartbeat.</p></div></div>
             <button class="text-button" data-route="material">Open material workbench <span>→</span></button>
@@ -73,8 +107,10 @@
             <div class="section-heading deep-head">
               <div><span class="section-index dark">03</span><div><h2>Projection explorer</h2><p>Each material’s next 60 days, with the right agent already picked for the fix.</p></div></div>
             </div>
+            <div class="ai-verdict" id="ai-verdict"></div>
             <div class="subtabs" id="network-tabs">
-              <button class="active" data-network-tab="all">Whole network</button>
+              <button class="active" data-network-tab="plan">✦ 7-day plan</button>
+              <button data-network-tab="all">Whole network</button>
               <button data-network-tab="excess">Overstock</button>
               <button data-network-tab="stockout">Run-out risk</button>
               <button data-network-tab="supply">Coverage</button>
@@ -119,7 +155,9 @@
               </table>
             </div>
             <div class="network-map" id="network-map" hidden></div>
+            <div class="network-plan" id="network-plan" hidden></div>
           </section>
+
         </section>
 
         <section class="page" id="page-material" data-page="material">
@@ -310,9 +348,194 @@
           <div class="digest-stories" id="digest-stories"></div>
         </section>
 
+        <section class="page" id="page-commitment" data-page="commitment">
+          <div class="rebalance-hero">
+            <div><span class="ai-badge inverse">✦ Commitment Monitor AI</span><h2>Every promise, watched. Breaches, predicted.</h2><p>Supplier delivery dates and shop-floor finish dates, each scored against the promiser's own track record — so a breach is flagged while there is still time to act, not after the due date has passed.</p></div>
+            <div class="hero-stat"><small>Needing attention</small><strong id="cm-attention">—</strong><span>promises broken or predicted to break</span></div>
+          </div>
+          <div class="metric-grid" id="cm-metrics"></div>
+
+          <section class="section-card">
+            <div class="section-heading">
+              <div><span class="section-index danger">01</span><div><h2>Breach radar</h2><p>Promises already broken or predicted to break before production needs the parts — hand-off one click away.</p></div></div>
+              <span class="status-pill status-critical" id="cm-radar-count">0 promises</span>
+            </div>
+            <div class="table-wrap"><table class="data-table"><thead id="cm-radar-head"></thead><tbody id="cm-radar-body"></tbody></table></div>
+          </section>
+
+          <section class="section-card">
+            <div class="section-heading">
+              <div><span class="section-index">02</span><div><h2>Commitment ledger</h2><p>Every open promise in the network — who made it, when it really lands, and whether the plan can absorb a slip.</p></div></div>
+              <span class="status-pill status-ok" id="cm-ledger-count">0 open</span>
+            </div>
+            <div class="subtabs" id="cm-tabs">
+              <button class="active" data-cm-tab="all">All open</button>
+              <button data-cm-tab="supplier">Supplier promises</button>
+              <button data-cm-tab="production">Production promises</button>
+            </div>
+            <div class="filter-bar"><label class="search-box grow">⌕<input id="cm-search" type="search" placeholder="Search material, order, or counterparty"></label></div>
+            <div class="table-wrap"><table class="data-table"><thead id="cm-ledger-head"></thead><tbody id="cm-ledger-body"></tbody></table></div>
+          </section>
+
+          <section class="section-card">
+            <div class="section-heading">
+              <div><span class="section-index dark">03</span><div><h2>Reliability scoreboard</h2><p>Who keeps their word — promise-kept rate, typical slip when late, and the value currently riding on each supplier.</p></div></div>
+            </div>
+            <div class="cm-scoreboard" id="cm-scoreboard"></div>
+          </section>
+        </section>
+
         <section class="page" id="page-dataset" data-page="dataset">
           <div id="dataset-root">
             <div class="skeleton-tile"><i class="wide"></i><i></i><i></i></div>
+          </div>
+        </section>
+
+        <section class="page" id="page-agents" data-page="agents">
+          <div class="rebalance-hero agents-hero">
+            <div>
+              <span class="ai-badge inverse">✦ The Compass team</span>
+              <h2>Four agents. One supply chain, run on evidence.</h2>
+              <p>Three agents watch the network and raise what matters — shortages, idle cash, broken promises. The fourth turns every finding into a finished document. Nothing touches the ERP until a named person approves, and every write can be undone.</p>
+            </div>
+            <div class="hero-stat"><small>The operating rule</small><strong>4 + you</strong><span>agents detect, draft, and explain — you approve</span></div>
+          </div>
+
+          <div class="ag-flow" aria-label="How the agents work together">
+            <span>⌁ Inventory Management</span><b>+</b>
+            <span>▦ Material Management</span><b>+</b>
+            <span>⇄ Rebalance Agent</span><b>+</b>
+            <span>◷ Commitment Monitor</span><b>→ raise situations →</b>
+            <span>✉ Outreach Desk drafts the document</span><b>→</b>
+            <span class="ag-flow-you">You approve</span>
+          </div>
+
+          <div class="agents-grid">
+            <article class="agent-card a1">
+              <header>
+                <span class="agent-icon">⌁</span>
+                <div>
+                  <small>Agent 01 · The early-warning system</small>
+                  <h3>Inventory Management</h3>
+                </div>
+              </header>
+              <p class="agent-pitch">Watches all 58 materials across both plants every single day and answers the only question that matters: <b>will anything stop a build line — and what will it cost us if it does?</b> No more scanning MRP exception lists hoping you catch the right one.</p>
+              <p class="ag-unlock-label">What it unlocks</p>
+              <ul class="ag-unlocks">
+                <li><strong>See trouble weeks before it lands.</strong> Every material's next 60 days in one projection explorer, sorted so whatever breaks first is already at the top.</li>
+                <li><strong>Prioritise by money, not by exception count.</strong> Days to the first line stop, build lines affected, and the committed sales revenue blocked behind each shortage.</li>
+                <li><strong>Never expedite what's already on a truck.</strong> When an inbound shipment covers a dip, the agent says "Covered · track shipment" instead of raising a false alarm.</li>
+                <li><strong>Find the cash sleeping in your warehouse.</strong> Overstock positions, capital parked in excess, and purchase orders that can safely be cancelled.</li>
+                <li><strong>Get root causes, not symptoms.</strong> One AI review diagnoses late vendor POs, wrong lead-time master data, and stale safety stocks — then drafts the governed fix, reasoning out loud on screen as it works.</li>
+                <li><strong>Plan on probabilities, not single dates.</strong> The AI risk lab simulates 250 futures per material for a line-stop probability with P10–P90 windows, sizes every safety buffer to its measured variability, and stress-tests the plan with what-if scenarios — all in memory, nothing written.</li>
+              </ul>
+              <footer class="agent-foot">
+                <p class="agent-payoff"><b>The payoff:</b> the morning spreadsheet hunt becomes one screen — what breaks first, what it costs, who fixes it.</p>
+                <button class="text-button" data-route="inventory">Open the control tower <span>→</span></button>
+              </footer>
+            </article>
+
+            <article class="agent-card a2">
+              <header>
+                <span class="agent-icon">▦</span>
+                <div>
+                  <small>Agent 02 · The deep-dive workbench</small>
+                  <h3>Material Management</h3>
+                </div>
+              </header>
+              <p class="agent-pitch">Pick any material and it assembles what a planner would normally collect from <b>six separate SAP transactions</b> — plan, BOM, supplier record, open orders, live shipments — into one workbench. Root-cause analysis drops from hours to minutes.</p>
+              <p class="ag-unlock-label">What it unlocks</p>
+              <ul class="ag-unlocks">
+                <li><strong>Know exactly which vehicles a part feeds.</strong> The BOM as a clickable graph — suppliers fan in, assemblies and vehicle models fan out, every edge labelled with quantity per unit.</li>
+                <li><strong>Know if a supplier's promise is worth anything.</strong> Actual lead time plotted against the planned value for every receipt, plus per-supplier on-time % and fill rate.</li>
+                <li><strong>See the whole pipeline before you panic-buy.</strong> Live ASN shipment tracking with ETAs, every open PO's progress, and the production orders already scheduled.</li>
+                <li><strong>Plan at any altitude.</strong> A 60-day projection chart with hover detail, and the same plan as a day-by-day pivot with a status on every date.</li>
+                <li><strong>Go from diagnosis to fix in one click.</strong> "Draft purchase order (AI)" — quantity sized from the plan gap, dates from real lead-time evidence, every sourcing option scored.</li>
+              </ul>
+              <footer class="agent-foot">
+                <p class="agent-payoff"><b>The payoff:</b> when a line is at risk, you raise the fix without retyping a single number.</p>
+                <button class="text-button" data-route="material">Open the workbench <span>→</span></button>
+              </footer>
+            </article>
+
+            <article class="agent-card a3">
+              <header>
+                <span class="agent-icon">⇄</span>
+                <div>
+                  <small>Agent 03 · The capital hunter</small>
+                  <h3>Rebalance Agent</h3>
+                </div>
+              </header>
+              <p class="agent-pitch">Chases idle capital. It finds stock sitting in the wrong place — or in no place at all — and proposes the <b>cheapest correction: move it, trim it, or write it off.</b> Every recommendation is pre-checked against demand, transit time, safety stock, and cash impact.</p>
+              <p class="ag-unlock-label">What it unlocks</p>
+              <ul class="ag-unlocks">
+                <li><strong>Stop buying what another plant already holds.</strong> Plant-to-plant transfers where a 3-day internal move beats any vendor lead time.</li>
+                <li><strong>Put a rupee value on acting.</strong> A capital-opportunity headline, and an idle-stock radar ranked by value with an explicit key date on every row.</li>
+                <li><strong>Keep surplus from ever landing.</strong> Supply to defer, reduce, or cancel — valued at exactly what cancelling releases.</li>
+                <li><strong>Give slow and dead stock an owner and a plan.</strong> A disposition for each: right-size the buffer, pause replenishment, return, markdown, or write-off review.</li>
+                <li><strong>Act three ways, all governed.</strong> Assign it to a peer, execute it with verification and undo, or hand it to the Outreach Desk with every detail carried over.</li>
+              </ul>
+              <footer class="agent-foot">
+                <p class="agent-payoff"><b>The payoff:</b> working-capital discipline without the quarter-end fire drill.</p>
+                <button class="text-button" data-route="rebalance">Open the rebalancer <span>→</span></button>
+              </footer>
+            </article>
+
+            <article class="agent-card a4">
+              <header>
+                <span class="agent-icon">✉</span>
+                <div>
+                  <small>Agent 04 · The drafting &amp; dispatch arm</small>
+                  <h3>Outreach Desk</h3>
+                </div>
+              </header>
+              <p class="agent-pitch">Detection without action is just a prettier report. The Outreach Desk turns every situation the other agents raise into a <b>finished, professional document</b> — and holds it until a named person approves. Nothing leaves the building on its own.</p>
+              <p class="ag-unlock-label">What it unlocks</p>
+              <ul class="ag-unlocks">
+                <li><strong>Hours of document preparation become seconds.</strong> Five document types drafted from live SAP data: purchase orders, delivery escalations, quality claims, supplier scorecards, and rebalance instructions.</li>
+                <li><strong>Every field backed by evidence.</strong> Per-field confidence — high-confidence fields arrive prefilled, amber ones stay locked until a human confirms them.</li>
+                <li><strong>The best supplier, already picked.</strong> Sourcing options scored from receipt history, with Compass's recommendation badged and preselected.</li>
+                <li><strong>Board-ready output.</strong> A live preview of the final letterhead A4 document, with PDF download.</li>
+                <li><strong>A clean audit trail, always.</strong> An outbox of everything dispatched, mandatory rejection reasons, undo for PO creations, and every action logged under the approver's name.</li>
+              </ul>
+              <footer class="agent-foot">
+                <p class="agent-payoff"><b>The payoff:</b> the loop closes — every finding becomes the exact artifact the outside world needs.</p>
+                <button class="text-button" data-route="supplier">Open the desk <span>→</span></button>
+              </footer>
+            </article>
+
+            <article class="agent-card a5">
+              <header>
+                <span class="agent-icon">◷</span>
+                <div>
+                  <small>Agent 05 · The promise watchtower</small>
+                  <h3>Commitment Monitor</h3>
+                </div>
+              </header>
+              <p class="agent-pitch">A supply chain runs on promises — supplier delivery dates, shop-floor finish dates. This agent treats every one as a <b>commitment to be watched</b>, scores it against the promiser's own track record, and predicts the breach <b>before the due date arrives</b>, not after.</p>
+              <p class="ag-unlock-label">What it unlocks</p>
+              <ul class="ag-unlocks">
+                <li><strong>Know a promise will break before it does.</strong> Every open delivery gets a predicted landing date from the supplier's actual receipt history — not the date on paper.</li>
+                <li><strong>See which breaches actually bite.</strong> Predicted arrivals are checked against the day production runs out — a slip the plan absorbs is noise; one that starves a line is a flagged breach.</li>
+                <li><strong>One ranked ledger of every open promise.</strong> Supplier schedule lines and production orders together, sorted broken → at risk → drifting → on track, valued in rupees.</li>
+                <li><strong>Reliability on the record.</strong> A scoreboard per supplier: promise-kept %, typical slip when late, the trend, and the value riding on them today.</li>
+                <li><strong>Escalate before it's late.</strong> One click drafts a pre-emptive delivery-confirmation letter in the Outreach Desk — evidence attached, approval required, governed as ever.</li>
+              </ul>
+              <footer class="agent-foot">
+                <p class="agent-payoff"><b>The payoff:</b> supplier chasing becomes early, evidence-backed, and rare — you call before the slip, not after.</p>
+                <button class="text-button" data-route="commitment">Open the watchtower <span>→</span></button>
+              </footer>
+            </article>
+          </div>
+
+          <div class="section-heading intro-heading ag-workspace-head">
+            <div><span class="section-index">+</span><div><h2>The workspace around them</h2><p>Where agent findings become owned, finished work.</p></div></div>
+          </div>
+          <div class="ag-workspace-grid">
+            <button class="ag-ws-card" data-route="resolution"><span>✓</span><div><strong>Resolution Hub</strong><p>A shared kanban where every agent-raised action gets an owner — with an autopilot toggle governing what the agents may execute alone.</p></div></button>
+            <button class="ag-ws-card" data-route="digest"><span>☉</span><div><strong>Daily Digest</strong><p>A morning briefing written by the agents from the live plan — the stories of the day, with every number pulled from that morning's data.</p></div></button>
+            <button class="ag-ws-card" id="ag-ws-copilot"><span>✦</span><div><strong>Ask Compass</strong><p>A copilot on every page for questions like "what's blocking the Trekker line?" or "which supplier is slipping?".</p></div></button>
+            <button class="ag-ws-card" data-route="dataset"><span>▤</span><div><strong>The dataset</strong><p>25+ real SAP tables behind the demo, deterministic and reproducible — every number on every screen traces to a table row.</p></div></button>
           </div>
         </section>
       </div>
@@ -324,15 +547,40 @@
     <div id="dialog-content"></div>
   </dialog>
 
+  <button class="select-fab" id="select-fab" aria-label="Selection mode — click items, then Enter" title="Select things on the board, then ask Compass about them">⌖<span>Select</span></button>
+  <div class="select-bar" id="select-bar" hidden>
+    <span>⌖ Selection mode — click rows, tiles or tasks<b id="select-count">0 selected</b></span>
+    <button class="primary-button" id="select-go">Ask Compass ↵</button>
+    <button class="outline-button" id="select-cancel">Cancel</button>
+  </div>
   <button class="copilot-fab" id="copilot-fab" aria-label="Ask Compass copilot">✦<span>Ask Compass</span></button>
   <aside class="copilot-drawer" id="copilot-drawer" hidden aria-label="Compass copilot">
     <header class="copilot-head"><div><span class="ai-glyph pulse">✦</span><div><strong>Compass copilot</strong><small id="copilot-status">Online</small></div></div><button class="icon-button" id="copilot-close" aria-label="Close copilot">×</button></header>
     <div class="copilot-messages" id="copilot-messages"></div>
+    <div class="copilot-context" id="copilot-context" hidden></div>
     <div class="copilot-chips" id="copilot-chips"></div>
     <form class="copilot-input" id="copilot-form"><input id="copilot-text" placeholder="Ask about a material, shortages, idle stock…" autocomplete="off"><button class="primary-button" type="submit">↑</button></form>
   </aside>
 
+  <div class="review-overlay" id="review-overlay" hidden aria-label="AI review in progress">
+    <div class="review-panel">
+      <header class="review-head">
+        <div class="review-title"><span class="ai-glyph pulse">✦</span><div><strong>Compass AI review</strong><small>Status · <b id="review-status">Connecting…</b></small></div></div>
+        <button class="icon-button" id="review-close" aria-label="Close review">×</button>
+      </header>
+      <div class="review-columns">
+        <div class="review-feed-pane"><h4>Agent reasoning · live</h4><div class="review-feed" id="review-feed"></div></div>
+        <div class="review-cards-pane"><h4>Root causes <b class="review-count" id="review-card-count">0</b></h4><div class="review-cards" id="review-cards"></div></div>
+      </div>
+      <div class="review-brief" id="review-brief" hidden><span class="ai-badge">✦ Network brief</span><p id="review-brief-text"></p></div>
+      <footer class="review-foot">
+        <small id="review-meta">Live scan over the SAP tables — every number traces to a row.</small>
+        <button class="primary-button" id="review-done" disabled>Reviewing…</button>
+      </footer>
+    </div>
+  </div>
+
   <div class="toast-region" id="toast-region" aria-live="polite"></div>
-  <script src="/static/app.js?v=29"></script>
+  <script src="/static/app.js?v=43"></script>
 </body>
 </html>
