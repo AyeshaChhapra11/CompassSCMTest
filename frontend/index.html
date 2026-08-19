@@ -8,65 +8,33 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23e85a30'/%3E%3Ctext x='16' y='22' font-family='Arial' font-size='17' font-weight='800' fill='white' text-anchor='middle'%3EC%3C/text%3E%3C/svg%3E">
   <link rel="preconnect" href="https://api.fontshare.com">
   <link href="https://api.fontshare.com/v2/css?f[]=satoshi@400,500,600,700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/styles.css?v=43">
+  <link rel="stylesheet" href="/static/styles.css?v=56">
 </head>
 <body>
-  <div class="boot-loader" id="boot-loader" aria-live="polite" aria-label="Compass is preparing the board">
+  <div class="boot-loader" id="boot-loader" aria-live="polite" aria-label="Compass is starting">
     <div class="bl-inner">
       <div class="bl-mark"><span class="bl-rings"><i></i><i></i><i></i></span><b>C</b></div>
-      <h2>Waking the agents</h2>
+      <h2>Starting Compass</h2>
       <p class="bl-tick" id="bl-tick">Connecting to the SAP tables…</p>
-      <div class="bl-steps">
-        <div class="bl-step" id="bl-step-data"><i class="bl-spin"></i><div><strong>Reading the live SAP plan</strong><small>stock · purchase orders · BOMs · sales — 25+ tables, row by row</small></div></div>
-        <div class="bl-step" id="bl-step-verdict"><i class="bl-spin"></i><div><strong>Scoring the network</strong><small>250 simulated futures per material · four health legs · the verdict</small></div></div>
-        <div class="bl-step" id="bl-step-plan"><i class="bl-spin"></i><div><strong>Sequencing the 7-day plan</strong><small>severity first · soonest first · a named owner on every task</small></div></div>
-      </div>
-      <div class="bl-bar"><i id="bl-bar-fill"></i></div>
+      <div class="bl-bar"><i></i></div>
     </div>
   </div>
   <div class="app-shell">
-    <aside class="sidebar" aria-label="Primary navigation">
-      <button class="brand" data-route="inventory" aria-label="Compass home">
-        <span class="brand-mark">C</span>
-        <span class="brand-copy"><strong>Compass</strong><small>Inventory intelligence</small></span>
-      </button>
-      <button class="sidebar-collapse" id="sidebar-collapse" aria-label="Close side panel" title="Close side panel">«</button>
-
-      <nav class="nav-list">
-        <p class="nav-label">Home</p>
-        <button class="nav-item active" data-route="hub"><span class="nav-icon">✦</span><span>Agent Hub</span></button>
-        <p class="nav-label">Agents</p>
-        <button class="nav-item" data-route="inventory"><span class="nav-icon">⌁</span><span>Inventory Management</span><small id="nav-risk-count">—</small></button>
-        <button class="nav-item" data-route="material"><span class="nav-icon">▦</span><span>Material Management</span></button>
-        <button class="nav-item" data-route="rebalance"><span class="nav-icon">⇄</span><span>Rebalance Agent</span><small id="nav-move-count">—</small></button>
-        <button class="nav-item" data-route="supplier"><span class="nav-icon">✉</span><span>Outreach Desk</span><small id="nav-case-count">—</small></button>
-        <button class="nav-item" data-route="commitment"><span class="nav-icon">◷</span><span>Commitment Monitor</span><small id="nav-commit-count">—</small></button>
-        <p class="nav-label workspace-label">Workspace</p>
-        <button class="nav-item" data-route="resolution"><span class="nav-icon">✓</span><span>Resolution Hub</span><small id="nav-work-count">—</small></button>
-        <button class="nav-item" data-route="digest"><span class="nav-icon">☉</span><span>Daily Digest</span></button>
-      </nav>
-
-      <div class="sidebar-foot">
-        <div class="ai-status"><span class="pulse"></span><div><strong>AI monitors active</strong><small>Last review · just now</small></div></div>
-        <button class="user-chip" aria-label="Open user menu"><span>AP</span><div><strong>Aarav Patel</strong><small>Material planner</small></div><b>⌄</b></button>
-      </div>
-    </aside>
-
     <main class="main-shell">
       <header class="topbar">
-        <div>
-          <button class="mobile-menu" id="mobile-menu" aria-label="Open navigation">☰</button>
-          <p class="crumb" id="page-crumb">Compass · Home</p>
-          <h1 id="page-title">Agent Hub</h1>
+        <div class="topbar-lead">
+          <button class="brand topbar-brand" data-route="hub" aria-label="Compass home — Agent Hub" title="Back to the Agent Hub">
+            <span class="brand-mark">C</span>
+          </button>
+          <button class="hub-back" id="hub-back" data-route="hub" hidden>← Agent Hub</button>
+          <div>
+            <p class="crumb" id="page-crumb">Compass · Home</p>
+            <h1 id="page-title">Agent Hub</h1>
+          </div>
         </div>
         <div class="top-actions">
           <span class="agent-ticker" id="agent-ticker"><i class="tick-dot"></i><em id="agent-ticker-text">Agent warming up…</em></span>
           <span class="data-pill"><i></i> SAP data synced <b id="as-of">—</b></span>
-          <button class="outline-button dataset-button" data-route="agents" title="Meet the agents — what each one unlocks"><span>✦</span> Agents</button>
-          <button class="outline-button dataset-button" data-route="dataset" title="What's inside the synthetic SAP dataset"><span>▤</span> Dataset</button>
-          <button class="icon-button" aria-label="Search">⌕</button>
-          <button class="icon-button notification" data-route="resolution" aria-label="Open resolution hub">♢<b id="top-work-count">0</b></button>
-          <button class="primary-button" id="daily-review">Run AI review <span>↗</span></button>
         </div>
       </header>
 
@@ -84,28 +52,22 @@
           </div>
           <div class="hub-divider"><small>All agents</small><b>5</b><i></i></div>
           <div class="hub-grid" id="hub-agents"></div>
-          <div class="hub-divider"><small>The workspace</small><b>4</b><i></i></div>
+          <div class="hub-divider"><small>The workspace</small><b>3</b><i></i></div>
           <div class="hub-grid" id="hub-workspace"></div>
+          <div class="hub-divider"><small>Data &amp; reference</small><b>3</b><i></i></div>
+          <div class="hub-grid" id="hub-data"></div>
         </section>
 
         <section class="page" id="page-inventory" data-page="inventory">
           <div class="section-heading intro-heading">
-            <div><span class="section-index">01</span><div><h2>Network pulse</h2><p>Every material, site, and supplier the agent is tracking — one heartbeat.</p></div></div>
+            <div><span class="section-index">01</span><div><h2>Network pulse</h2><p>The six numbers that run the day — line-stop risk, revenue exposure, inventory position, and the cash the agent can release.</p></div></div>
             <button class="text-button" data-route="material">Open material workbench <span>→</span></button>
           </div>
-          <div class="metric-grid" id="network-metrics"></div>
-          <div class="metric-grid impact" id="impact-metrics"></div>
-
-          <section class="section-card risk-card">
-            <div class="section-heading">
-              <div><span class="section-index danger">02</span><div><h2>Caught before it costs you</h2><p>Deviations the agent intercepted — missed shipments, idle stock, and spend it can still recall.</p></div></div>
-            </div>
-            <div class="risk-summary six" id="risk-summary"></div>
-          </section>
+          <div class="metric-grid compact" id="network-metrics"></div>
 
           <section class="section-card deepdive-card">
             <div class="section-heading deep-head">
-              <div><span class="section-index dark">03</span><div><h2>Projection explorer</h2><p>Each material’s next 60 days, with the right agent already picked for the fix.</p></div></div>
+              <div><span class="section-index dark">02</span><div><h2>Projection explorer</h2><p>The week’s plan first, then every material’s next 60 days — with the right agent already picked for the fix.</p></div></div>
             </div>
             <div class="ai-verdict" id="ai-verdict"></div>
             <div class="subtabs" id="network-tabs">
@@ -419,18 +381,27 @@
                   <h3>Inventory Management</h3>
                 </div>
               </header>
-              <p class="agent-pitch">Watches all 58 materials across both plants every single day and answers the only question that matters: <b>will anything stop a build line — and what will it cost us if it does?</b> No more scanning MRP exception lists hoping you catch the right one.</p>
-              <p class="ag-unlock-label">What it unlocks</p>
+              <p class="agent-pitch">Continuous surveillance of all 58 production materials across both plants, resolved to one executive question: <b>will anything stop a build line — and what is the revenue exposure if it does?</b> MRP exception mining is retired; the control tower carries the answer.</p>
+              <p class="ag-unlock-label">Core capabilities</p>
               <ul class="ag-unlocks">
-                <li><strong>See trouble weeks before it lands.</strong> Every material's next 60 days in one projection explorer, sorted so whatever breaks first is already at the top.</li>
-                <li><strong>Prioritise by money, not by exception count.</strong> Days to the first line stop, build lines affected, and the committed sales revenue blocked behind each shortage.</li>
-                <li><strong>Never expedite what's already on a truck.</strong> When an inbound shipment covers a dip, the agent says "Covered · track shipment" instead of raising a false alarm.</li>
-                <li><strong>Find the cash sleeping in your warehouse.</strong> Overstock positions, capital parked in excess, and purchase orders that can safely be cancelled.</li>
-                <li><strong>Get root causes, not symptoms.</strong> One AI review diagnoses late vendor POs, wrong lead-time master data, and stale safety stocks — then drafts the governed fix, reasoning out loud on screen as it works.</li>
-                <li><strong>Plan on probabilities, not single dates.</strong> The AI risk lab simulates 250 futures per material for a line-stop probability with P10–P90 windows, sizes every safety buffer to its measured variability, and stress-tests the plan with what-if scenarios — all in memory, nothing written.</li>
+                <li><strong>60-day forward visibility.</strong> Projected inventory for every material across the full planning horizon, ranked by time-to-line-stop — the day's priorities are set before the shift starts.</li>
+                <li><strong>Revenue-weighted triage.</strong> Days to first line stop, build lines at risk, and the committed sales revenue blocked behind each shortage — exceptions worked by financial exposure, not by count.</li>
+                <li><strong>Expedite discipline via ASN netting.</strong> In-transit shipments are netted against every projected dip — "Covered · track shipment" replaces the false alarm, and premium freight is never spent on material already in motion.</li>
+                <li><strong>Working-capital release.</strong> Excess positions above plan targets, capital locked in overstock, and open POs eligible for cancellation — quantified in rupees and releasable without breaching a single service-level target.</li>
+                <li><strong>Root-cause analytics with governed execution.</strong> One AI review classifies late vendor POs, stale lead-time master data, and outdated safety stocks — then drafts the corrective action for named approval, reasoning on screen, every write undoable.</li>
+                <li><strong>Probabilistic risk modelling.</strong> A 250-scenario Monte Carlo per material yields line-stop probability with P10–P90 run-out windows; service-level safety-stock optimization sizes every buffer to measured demand and lead-time variability; what-if stress tests run fully in memory — nothing touches the ERP.</li>
+                <li><strong>The Compass Plan.</strong> The AI compiles the week into a 7-day execution plan — every attention item sequenced worst-first, severity-graded P1–P3, owner-assigned, one click from hand-off, with the revenue each day protects stated up front.</li>
               </ul>
+              <p class="ag-unlock-label">The questions leadership asks — answered from live data</p>
+              <div class="ag-usecases">
+                <p><b>“Which shortage threatens output first?”</b> The board opens pre-ranked by time-to-line-stop and revenue at risk — triage is complete before the morning meeting starts.</p>
+                <p><b>“Why did we pay premium freight for material already in transit?”</b> ASN netting flags covered dips before the expedite is raised — that invoice stops recurring.</p>
+                <p><b>“Finance wants the inventory number down. By how much, and where?”</b> The exact capital in excess stock, the cancellable open orders, and a governed release plan — defensible in any working-capital review.</p>
+                <p><b>“When were our safety stocks last reviewed?”</b> Every buffer recalculated to target service levels from actual demand and lead-time variability — deployed through named approval, with undo.</p>
+                <p><b>“A critical supplier is slipping — what is our exposure?”</b> Scenario stress-testing quantifies the lines affected and settles the call: expedite, transfer, or hold with confidence.</p>
+              </div>
               <footer class="agent-foot">
-                <p class="agent-payoff"><b>The payoff:</b> the morning spreadsheet hunt becomes one screen — what breaks first, what it costs, who fixes it.</p>
+                <p class="agent-payoff"><b>The payoff:</b> exception hunting becomes a single control tower — what stops first, the revenue behind it, and the governed fix already drafted.</p>
                 <button class="text-button" data-route="inventory">Open the control tower <span>→</span></button>
               </footer>
             </article>
@@ -538,6 +509,194 @@
             <button class="ag-ws-card" data-route="dataset"><span>▤</span><div><strong>The dataset</strong><p>25+ real SAP tables behind the demo, deterministic and reproducible — every number on every screen traces to a table row.</p></div></button>
           </div>
         </section>
+
+        <section class="page" id="page-datahub" data-page="datahub">
+          <div class="rebalance-hero ob-hero">
+            <div>
+              <span class="ai-badge inverse">◈ Data Hub</span>
+              <h2>The data behind every agent.</h2>
+              <p>Pick an agent to see exactly what Compass reads to run it — the S/4HANA modules, the tables, and the Z-objects behind every number on its board. Read-only, and every screen traceable to a row.</p>
+            </div>
+            <div class="hero-stat"><small>Behind this demo</small><strong>25+ tables</strong><span>read-only · deterministic · traceable</span></div>
+          </div>
+
+          <div class="dh-grid" aria-label="Agents in Compass">
+            <button class="dh-agent active" data-dh-agent="inventory">
+              <span class="dh-icon">⌁</span>
+              <h3>Inventory Management</h3>
+              <small>Agent 01 · control tower</small>
+              <span class="dh-pill live">● Data guide live</span>
+            </button>
+            <button class="dh-agent" data-dh-agent="material">
+              <span class="dh-icon">▦</span>
+              <h3>Material Management</h3>
+              <small>Agent 02 · workbench</small>
+              <span class="dh-pill">Coming next</span>
+            </button>
+            <button class="dh-agent" data-dh-agent="rebalance">
+              <span class="dh-icon">⇄</span>
+              <h3>Rebalance Agent</h3>
+              <small>Agent 03 · working capital</small>
+              <span class="dh-pill">Coming next</span>
+            </button>
+            <button class="dh-agent" data-dh-agent="supplier">
+              <span class="dh-icon">✉</span>
+              <h3>Outreach Desk</h3>
+              <small>Agent 04 · outbound</small>
+              <span class="dh-pill">Coming next</span>
+            </button>
+            <button class="dh-agent" data-dh-agent="commitment">
+              <span class="dh-icon">◷</span>
+              <h3>Commitment Monitor</h3>
+              <small>Agent 05 · promises</small>
+              <span class="dh-pill">Coming next</span>
+            </button>
+          </div>
+
+          <div id="dh-detail">
+          <div class="dh-detail-head"><span class="dh-detail-icon">⌁</span><div><h2>Inventory Management — what it runs on</h2><p>The modules, tables and Z-objects Compass uses to keep this agent's board live.</p></div></div>
+
+          <section class="section-card">
+            <div class="section-heading">
+              <div><span class="section-index">01</span><div><h2>What Compass reads from S/4HANA</h2><p>Five module areas feed the Inventory Agent. Four are required; one is recommended and unlocks expedite discipline.</p></div></div>
+            </div>
+            <div class="ob-mod-grid">
+              <article class="ob-mod">
+                <div class="ob-mod-top"><span class="ob-code">MM</span><span class="status-pill ob-need-req">Required</span></div>
+                <h3>Materials Management</h3>
+                <p>Material and vendor masters, plant planning parameters, storage-location stock, valuation.</p>
+                <p class="ob-mod-feeds">→ identity of every part, buffers and lead times, on-hand positions, every rupee figure</p>
+              </article>
+              <article class="ob-mod">
+                <div class="ob-mod-top"><span class="ob-code">MM-PUR</span><span class="status-pill ob-need-req">Required</span></div>
+                <h3>Purchasing</h3>
+                <p>Requisitions, purchase orders, confirmed schedule lines, and the goods-receipt history behind them.</p>
+                <p class="ob-mod-feeds">→ open supply, supplier promises, the lead-time evidence behind reliability scores</p>
+              </article>
+              <article class="ob-mod">
+                <div class="ob-mod-top"><span class="ob-code">PP</span><span class="status-pill ob-need-req">Required</span></div>
+                <h3>Production &amp; MRP</h3>
+                <p>MRP run results, production and planned orders, reservations, bills of material.</p>
+                <p class="ob-mod-feeds">→ the 60-day projection, shortage pegging, build-lines-affected counts</p>
+              </article>
+              <article class="ob-mod">
+                <div class="ob-mod-top"><span class="ob-code">SD</span><span class="status-pill ob-need-req">Required</span></div>
+                <h3>Sales &amp; Distribution</h3>
+                <p>Sales orders with schedule lines, and the customer master behind them.</p>
+                <p class="ob-mod-feeds">→ revenue-blocked triage — what each shortage costs in committed sales</p>
+              </article>
+              <article class="ob-mod">
+                <div class="ob-mod-top"><span class="ob-code">LE</span><span class="status-pill ob-need-rec">Recommended</span></div>
+                <h3>Logistics Execution</h3>
+                <p>Inbound deliveries — the advance shipping notices already on the road.</p>
+                <p class="ob-mod-feeds">→ ASN netting: “Covered · track shipment” instead of premium freight</p>
+              </article>
+            </div>
+          </section>
+
+          <section class="section-card">
+            <div class="section-heading">
+              <div><span class="section-index">02</span><div><h2>The extraction list — table by table</h2><p>The exact SAP tables the Inventory Agent reads, what each one feeds, and how it loads.</p></div></div>
+              <span class="status-pill status-ok">25 tables · read-only</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table ob-extract-table">
+                <thead><tr><th>SAP table</th><th>What it holds</th><th>What it feeds in the agent</th><th>Load pattern</th><th>Need</th></tr></thead>
+                <tbody>
+                  <tr class="ob-group-row"><td colspan="5">Master data &amp; stock · MM</td></tr>
+                  <tr><td><span class="ob-code">MARA</span> <span class="ob-code">MAKT</span></td><td>Material master and descriptions — every part and vehicle</td><td>Identity and plain-English names on every screen</td><td>Initial + weekly delta</td><td><span class="status-pill ob-need-req">Required</span></td></tr>
+                  <tr><td><span class="ob-code">MARC</span></td><td>Plant planning data — safety stock (EISBE), planned lead time (PLIFZ), MRP type, ABC class</td><td>Buffer health, lead-time checks, the ABC risk strip, the safety-stock optimizer</td><td>Initial + daily delta</td><td><span class="status-pill ob-need-req">Required</span></td></tr>
+                  <tr><td><span class="ob-code">MARD</span></td><td>Storage-location stock — on-hand by plant and bin</td><td>Network pulse, days of cover, stock elsewhere in the network</td><td>Daily delta</td><td><span class="status-pill ob-need-req">Required</span></td></tr>
+                  <tr><td><span class="ob-code">MBEW</span></td><td>Material valuation — price per unit</td><td>Every rupee figure: revenue blocked, capital parked, cancellable spend</td><td>Daily delta</td><td><span class="status-pill ob-need-req">Required</span></td></tr>
+                  <tr class="ob-group-row"><td colspan="5">Purchasing · MM-PUR</td></tr>
+                  <tr><td><span class="ob-code">LFA1</span></td><td>Vendor master — supplier names and locations</td><td>The network map, supplier filters, scorecards</td><td>Initial + weekly delta</td><td><span class="status-pill ob-need-req">Required</span></td></tr>
+                  <tr><td><span class="ob-code">EBAN</span></td><td>Purchase requisitions — demand not yet ordered</td><td>The coverage tab’s full inbound picture</td><td>Daily delta</td><td><span class="status-pill ob-need-rec">Recommended</span></td></tr>
+                  <tr><td><span class="ob-code">EKKO</span> <span class="ob-code">EKPO</span></td><td>Purchase order header and items — supplier, values, quantities</td><td>Open supply, received-vs-ordered progress, cancellable orders</td><td>Daily delta</td><td><span class="status-pill ob-need-req">Required</span></td></tr>
+                  <tr><td><span class="ob-code">EKET</span></td><td>Schedule lines — the delivery dates suppliers confirmed</td><td>Promise tracking and the planned side of lead-time evidence</td><td>Daily delta</td><td><span class="status-pill ob-need-req">Required</span></td></tr>
+                  <tr><td><span class="ob-code">EKBE</span></td><td>PO history — what actually arrived, and when</td><td>Actual lead times, on-time %, the Monte Carlo’s lead-time jitter</td><td>Initial 12 months + daily delta</td><td><span class="status-pill ob-need-req">Required</span></td></tr>
+                  <tr class="ob-group-row"><td colspan="5">MRP &amp; production · PP</td></tr>
+                  <tr><td><span class="ob-code">MDKP</span> <span class="ob-code">MDTB</span></td><td>MRP run results — the day-by-day plan per material</td><td>The 60-day projection explorer itself</td><td>Daily, after your MRP run</td><td><span class="status-pill ob-need-req">Required</span></td></tr>
+                  <tr><td><span class="ob-code">T458A</span></td><td>MRP element texts</td><td>Readable labels on every plan line</td><td>Initial only</td><td><span class="status-pill ob-need-req">Required</span></td></tr>
+                  <tr><td><span class="ob-code">AFKO</span> <span class="ob-code">AFPO</span></td><td>Production orders — in-house supply already scheduled</td><td>The pipeline tab and production adherence</td><td>Daily delta</td><td><span class="status-pill ob-need-req">Required</span></td></tr>
+                  <tr><td><span class="ob-code">PLAF</span></td><td>Planned orders — MRP proposals not yet firmed</td><td>Coverage over the full 60-day horizon</td><td>Daily delta</td><td><span class="status-pill ob-need-rec">Recommended</span></td></tr>
+                  <tr><td><span class="ob-code">RESB</span></td><td>Reservations and dependent requirements — which build consumes which part</td><td>Pegging every shortage to build lines and the revenue behind them</td><td>Daily delta</td><td><span class="status-pill ob-need-req">Required</span></td></tr>
+                  <tr class="ob-group-row"><td colspan="5">Bills of material · PP-BOM</td></tr>
+                  <tr><td><span class="ob-code">MAST</span> <span class="ob-code">STPO</span></td><td>BOM links and items — what goes into what</td><td>The BOM explosion graph and build-lines-affected counts</td><td>Initial + weekly delta</td><td><span class="status-pill ob-need-req">Required</span></td></tr>
+                  <tr class="ob-group-row"><td colspan="5">Sales · SD</td></tr>
+                  <tr><td><span class="ob-code">VBAK</span> <span class="ob-code">VBAP</span></td><td>Sales orders — committed vehicles and their values</td><td>Revenue-weighted triage: shortages ranked by blocked sales</td><td>Daily delta</td><td><span class="status-pill ob-need-req">Required</span></td></tr>
+                  <tr><td><span class="ob-code">VBEP</span></td><td>Sales schedule lines — when each vehicle is due</td><td>The timing of revenue at risk against each projected dip</td><td>Daily delta</td><td><span class="status-pill ob-need-req">Required</span></td></tr>
+                  <tr><td><span class="ob-code">KNA1</span></td><td>Customer master — who is waiting on the build</td><td>Named customers behind the revenue figures</td><td>Initial + weekly delta</td><td><span class="status-pill ob-need-rec">Recommended</span></td></tr>
+                  <tr class="ob-group-row"><td colspan="5">Inbound logistics · LE</td></tr>
+                  <tr><td><span class="ob-code">LIKP</span> <span class="ob-code">LIPS</span></td><td>Inbound deliveries — ASNs already in transit</td><td>ASN netting: dips marked “Covered · track shipment” before anyone expedites</td><td>Hourly or daily delta</td><td><span class="status-pill ob-need-rec">Recommended</span></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="section-card">
+            <div class="section-heading">
+              <div><span class="section-index">03</span><div><h2>Z-objects — what Compass ships, what you bring</h2><p>One transportable package from Compass, and a place for every custom table your planners already rely on.</p></div></div>
+            </div>
+            <div class="ob-z-grid">
+              <article class="ob-z-card">
+                <div class="ob-z-head"><h3>The ZCOMPASS package</h3><span class="status-pill ob-need-req">Ships with Compass · one transport</span></div>
+                <p>A single transport your Basis team imports in about 15 minutes. It contains read-only CDS extraction views — pre-joined so Compass never queries raw tables twice — and the job that schedules the deltas. No modifications, no user exits, nothing in your namespace beyond Z.</p>
+                <div class="ob-view-list">
+                  <div class="ob-view-row"><span class="ob-code">ZC_INV_POSITION</span><p>Stock, buffers and valuation joined per material and plant</p></div>
+                  <div class="ob-view-row"><span class="ob-code">ZC_OPEN_SUPPLY</span><p>POs, schedule lines, production and planned orders in one feed</p></div>
+                  <div class="ob-view-row"><span class="ob-code">ZC_GR_HISTORY</span><p>12 months of receipts vs promises, pre-joined for reliability scoring</p></div>
+                  <div class="ob-view-row"><span class="ob-code">ZC_MRP_ELEMENTS</span><p>The MRP plan flattened, with element texts resolved</p></div>
+                  <div class="ob-view-row"><span class="ob-code">ZC_BOM_WHEREUSED</span><p>Where-used paths from component up to vehicle level</p></div>
+                  <div class="ob-view-row"><span class="ob-code">ZC_SO_PEGGING</span><p>Open sales demand pegged down to components</p></div>
+                  <div class="ob-view-row"><span class="ob-code">ZCOMPASS_EXTRACT</span><p>The background job that runs the deltas on your schedule</p></div>
+                </div>
+              </article>
+              <article class="ob-z-card">
+                <div class="ob-z-head"><h3>Bring your Z tables</h3><span class="status-pill ob-need-rec">Yours · mapped in the workshop</span></div>
+                <p>Most landscapes carry years of custom tables the planners trust more than the standard ones. They are welcome. If a table carries a material, plant or vendor key, it can be wired into the same feeds — mapped during setup, no code needed on your side. Typical guests:</p>
+                <div class="ob-view-list">
+                  <div class="ob-view-row"><span class="ob-code">Z*_SAFETY</span><p>Planner safety-stock overrides — read instead of, or alongside, MARC</p></div>
+                  <div class="ob-view-row"><span class="ob-code">Z*_VENDRATE</span><p>Vendor ratings and approved-supplier lists — folded into sourcing scores</p></div>
+                  <div class="ob-view-row"><span class="ob-code">Z*_FREIGHT</span><p>Expedite and freight cost tables — prices the cost of every rush</p></div>
+                  <div class="ob-view-row"><span class="ob-code">Z*_CALENDAR</span><p>Plant and line calendars — sharpens the line-stop date math</p></div>
+                  <div class="ob-view-row"><span class="ob-code">Z*_SUBST</span><p>Material substitution lists — one more option before an expedite</p></div>
+                </div>
+                <p class="ob-z-note">Not on this list? Bring it anyway — the mapping session exists for exactly that.</p>
+              </article>
+            </div>
+          </section>
+
+          <section class="section-card">
+            <div class="section-heading">
+              <div><span class="section-index dark">04</span><div><h2>What unlocks when</h2><p>Every Inventory Agent capability, the data behind it, and the moment it lights up on your board.</p></div></div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table ob-unlock-table">
+                <thead><tr><th>Capability</th><th>The data behind it</th><th>Lights up</th></tr></thead>
+                <tbody>
+                  <tr><td><b>60-day projection explorer</b> — every material’s plan, ranked worst-first</td><td><span class="ob-code">MDKP·MDTB</span> <span class="ob-code">MARD</span> <span class="ob-code">MARC</span></td><td><span class="ob-when day1">Day 1 · first extract</span></td></tr>
+                  <tr><td><b>Revenue-blocked triage</b> — shortages priced in committed sales</td><td><span class="ob-code">VBAK·VBAP·VBEP</span> <span class="ob-code">RESB</span></td><td><span class="ob-when day1">Day 1 · first extract</span></td></tr>
+                  <tr><td><b>Days of cover &amp; buffer health</b> — safety stock as have / target</td><td><span class="ob-code">MARC</span> <span class="ob-code">MARD</span> <span class="ob-code">MDTB</span></td><td><span class="ob-when day1">Day 1 · first extract</span></td></tr>
+                  <tr><td><b>Working-capital release</b> — overstock, idle cash, cancellable POs</td><td><span class="ob-code">MBEW</span> <span class="ob-code">MARD</span> <span class="ob-code">EKPO</span></td><td><span class="ob-when day1">Day 1 · first extract</span></td></tr>
+                  <tr><td><b>ASN netting</b> — “Covered · track shipment” before anyone expedites</td><td><span class="ob-code">LIKP·LIPS</span> <span class="ob-code">EKET</span></td><td><span class="ob-when asn">With the LE feed</span></td></tr>
+                  <tr><td><b>Supplier reliability</b> — actual lead time and on-time % per vendor</td><td><span class="ob-code">EKET</span> vs <span class="ob-code">EKBE</span></td><td><span class="ob-when hist">With 12-month history</span></td></tr>
+                  <tr><td><b>Monte Carlo line-stop odds</b> — 250 simulated futures per material</td><td><span class="ob-code">EKBE</span> <span class="ob-code">RESB</span> — real variability, not guesses</td><td><span class="ob-when hist">With 12-month history</span></td></tr>
+                  <tr><td><b>Safety-stock optimizer</b> — every buffer sized to a service level</td><td><span class="ob-code">MARC</span> + demand variability from <span class="ob-code">RESB</span></td><td><span class="ob-when hist">With 12-month history</span></td></tr>
+                  <tr><td><b>AI review, network verdict &amp; the 7-day plan</b> — the agent’s full read</td><td>Everything above, together</td><td><span class="ob-when day1">Day 1 · sharpens with history</span></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <div class="ob-next">
+            <div><h3>See what this data powers</h3><p>This demo runs on a synthetic twin of this exact table list — every number on the agent's board traces back to a row in it.</p></div>
+            <div class="ob-next-actions">
+              <button class="primary-button" data-route="inventory">Open the Inventory Agent <span>→</span></button>
+              <button class="outline-button" data-route="dataset">Browse the dataset it runs on <span>→</span></button>
+            </div>
+          </div>
+          </div>
+        </section>
       </div>
     </main>
   </div>
@@ -581,6 +740,6 @@
   </div>
 
   <div class="toast-region" id="toast-region" aria-live="polite"></div>
-  <script src="/static/app.js?v=43"></script>
+  <script src="/static/app.js?v=51"></script>
 </body>
 </html>

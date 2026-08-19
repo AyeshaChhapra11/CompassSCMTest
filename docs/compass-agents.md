@@ -26,16 +26,15 @@ plants** every day and answers one question: *will anything stop a build line,
 and what will it cost us if it does?*
 
 ### What it showcases
-- **Network pulse** — units in the network, days of cover, connected plants /
-  vendors / dispatch yards, and how many materials the agent has flagged.
-- **Impact tiles** — the three numbers a plant head cares about: *days to the
-  first line stop*, *how many build lines are affected*, and *how much
-  committed sales revenue is blocked* behind the shortages (deduplicated, so
-  vehicle prices are never double-counted).
-- **"Caught before it costs you"** — what the agent intercepted: shortage
-  units it can still recover, revenue it can protect, overstock positions,
-  cash parked in excess, purchase orders that can safely be cancelled, and
-  spend it can recall.
+- **Network pulse — the executive KPI strip** — six numbers in a single row,
+  chosen so leadership and buyers read the same board: *days to first line
+  stop* (production continuity), *revenue at risk* (build lines and committed
+  sales lines exposed, deduplicated so vehicle prices are never
+  double-counted), *inventory on hand* (value at standard price, with units
+  network-wide), *days of cover* (with the share of materials at a healthy
+  position), *capital in overstock* (releasable without breaching service
+  levels), and *recallable PO spend* (open purchase orders no demand actually
+  needs). Risk tiles turn red the moment they bite.
 - **Projection explorer** — every material's next 60 days in one table. Rows
   are **sorted by priority**: worst status first, then whoever hurts soonest,
   then ABC class, then money at stake. Five tabs, each answering a different
@@ -126,6 +125,32 @@ lists, a planner opens one screen and sees *what breaks first, what it costs,
 and who fixes it* — with the agent's evidence one click away. Prioritising by
 blocked revenue instead of exception count means the team works on what
 actually protects the build program.
+
+### The questions leadership asks — answered from live data
+Five questions every automotive SCM leadership team asks, each answered by
+something the demo shows:
+
+- **"Which shortage threatens output first?"** — the board opens pre-ranked
+  by time-to-line-stop and revenue at risk (projection explorer + impact
+  tiles); triage is complete before the morning meeting starts.
+- **"Why did we pay premium freight for material already in transit?"** —
+  ASN netting marks covered dips *"Covered · track shipment"* before the
+  expedite is raised, so that invoice stops recurring.
+- **"Finance wants the inventory number down. By how much, and where?"** —
+  the exact capital in excess stock, the cancellable open orders, and a
+  governed release plan (the Network pulse strip + the Overstock tab) —
+  defensible in any working-capital review.
+- **"When were our safety stocks last reviewed?"** — the service-level
+  optimizer recalculates every buffer from actual demand and lead-time
+  variability, deployed through named approval with undo.
+- **"A critical supplier is slipping — what is our exposure?"** — what-if
+  scenarios and the 250-run Monte Carlo quantify the lines affected and
+  settle the call: expedite, transfer, or hold with confidence.
+
+The **Compass Plan** ties it together: the AI compiles the week into a 7-day
+execution plan — every attention item sequenced worst-first, severity-graded
+P1–P3, owner-assigned, one click from hand-off, with the revenue each day
+protects stated up front.
 
 ---
 

@@ -52,6 +52,7 @@ const routeMeta = {
   digest: ["Workspace · Morning briefing", "Daily Digest"],
   dataset: ["Reference · Synthetic SAP dataset", "The data behind Compass"],
   agents: ["Reference · Meet the agents", "What each agent unlocks"],
+  datahub: ["Data · What each agent runs on", "Data Hub"],
 };
 
 const statusLabel = {
@@ -115,21 +116,14 @@ async function request(url, options = {}) {
 }
 
 // ---------------------------------------------------------------- boot loader
-// Full-page splash while the agents get the board ready. The three steps tick
-// off on REAL milestones (bootstrap data, the verdict, the 7-day plan) - the
-// rotating line just narrates what's happening in between.
+// Brief Compass splash — only while the bootstrap data is on its way. Each
+// agent then shows its own in-page skeletons while its numbers compute.
 
 const BOOT_TICKS = [
   "Connecting to the SAP tables…",
-  "Walking the BOMs up to the vehicles they feed…",
-  "Checking every supplier's delivery record…",
-  "Jittering receipts across 250 simulated futures…",
-  "Weighing buffers against measured variability…",
-  "Pegging shortages to committed sales orders…",
-  "Writing the verdict…",
-  "Putting a named owner on every task…",
+  "Reading the live plan…",
+  "Waking the agents…",
 ];
-const bootStepsDone = new Set();
 let bootTickTimer = null;
 
 function startBootLoader() {
@@ -141,43 +135,54 @@ function startBootLoader() {
   }, 1900);
 }
 
-function markBoot(step) {
-  const loader = $("#boot-loader");
-  if (!loader || loader.classList.contains("off") || bootStepsDone.has(step)) return;
-  bootStepsDone.add(step);
-  const stepEl = $(`#bl-step-${step}`);
-  if (stepEl) {
-    stepEl.classList.add("done");
-    const spin = $(".bl-spin", stepEl);
-    if (spin) spin.outerHTML = `<i class="bl-check">✓</i>`;
-  }
-  const fill = $("#bl-bar-fill");
-  if (fill) fill.style.width = `${Math.round(100 * bootStepsDone.size / 3)}%`;
-  if (bootStepsDone.size >= 3) dismissBootLoader();
-}
-
 function dismissBootLoader() {
   const loader = $("#boot-loader");
   if (!loader || loader.classList.contains("off")) return;
   clearInterval(bootTickTimer);
-  const tick = $("#bl-tick");
-  if (tick) tick.textContent = "The board is ready.";
   setTimeout(() => {
     loader.classList.add("off");
     setTimeout(() => loader.remove(), 650);
-  }, 380);
+  }, 180);
 }
 
 startBootLoader();
-setTimeout(dismissBootLoader, 45000);   // failsafe: never trap the user
+setTimeout(dismissBootLoader, 20000);   // failsafe: never trap the user
 
 function showSkeletons() {
   const tile = `<div class="skeleton-tile"><i></i><i class="wide"></i><i></i></div>`;
-  $("#network-metrics").innerHTML = tile.repeat(4);
-  $("#impact-metrics").innerHTML = tile.repeat(3);
-  $("#risk-summary").innerHTML = `<div class="risk-stat">${`<span class="skeleton-line"></span>`.repeat(3)}</div>`.repeat(6);
+  $("#network-metrics").innerHTML = tile.repeat(6);
+  $("#ai-verdict").innerHTML = `<div class="skeleton-tile"><i class="wide"></i><i></i><i></i></div>`;
   $("#network-body").innerHTML = `<tr><td colspan="14">${`<div class="skeleton-row"></div>`.repeat(6)}</td></tr>`;
   $("#resolution-stats").innerHTML = tile.repeat(4);
+}
+
+// per-agent skeletons: each board paints its own placeholders while it loads,
+// so navigation is never blocked by a full-page loader
+function showMaterialSkeleton() {
+  const tile = `<div class="skeleton-tile"><i></i><i class="wide"></i><i></i></div>`;
+  const status = $("#material-status");
+  if (status) { status.className = "status-pill"; status.textContent = "Loading…"; }
+  const metrics = $("#material-metrics");
+  if (metrics) metrics.innerHTML = tile.repeat(6);
+  const rec = $("#material-recommendation");
+  if (rec) rec.innerHTML = `<div class="skeleton-tile"><i class="wide"></i><i></i><i></i></div>`;
+  const other = $("#other-locations");
+  if (other) other.innerHTML = `<div class="skeleton-tile"><i></i><i></i></div>`;
+}
+
+function showSupplierSkeleton() {
+  const list = $("#sd-case-list");
+  if (list && !list.children.length) {
+    list.innerHTML = `<div class="skeleton-tile"><i class="wide"></i><i></i><i></i></div>`.repeat(3);
+  }
+}
+
+function showCommitmentSkeleton() {
+  const tile = `<div class="skeleton-tile"><i></i><i class="wide"></i><i></i></div>`;
+  const metrics = $("#cm-metrics");
+  if (metrics) metrics.innerHTML = tile.repeat(4);
+  const radar = $("#cm-radar-body");
+  if (radar) radar.innerHTML = `<tr><td colspan="11">${`<div class="skeleton-row"></div>`.repeat(4)}</td></tr>`;
 }
 
 // rotating topbar presence line: what the agent is doing between interactions
@@ -228,9 +233,9 @@ async function boot({ quiet = false } = {}) {
     app.riskData = app.safetyData = app.verdict = app.workPlan = null;   // plan changed: AI recomputes
     app.selectedMaterial ||= chooseInitialMaterial();
     renderAll();
-    markBoot("data");
+    dismissBootLoader();
     startTicker();
-    // fill the Outreach Desk nav badge without blocking boot
+    // warm the Outreach Desk state without blocking boot
     request("/api/supplier-desk/state").then((st) => { app.supplier = st; renderSupplierDesk(); }).catch(() => {});
     await loadMaterial(app.selectedMaterial, true);
     if (!quiet) toast("Live SAP plan and agent recommendations loaded.", "Compass");
@@ -306,9 +311,18 @@ const HUB_WORKSPACE = [
   { route: "copilot", icon: "✦", name: "Ask Compass", cat: "Workspace", badge: "Live",
     desc: "The copilot on every page. Ask anything in plain English — or point & ask: double-click rows, tiles and tasks (or use ⌖ Select) and question them directly.",
     beat: () => "point & ask · multi-select · grounded answers" },
+];
+
+const HUB_DATA = [
+  { route: "datahub", icon: "◈", name: "Data Hub", cat: "Data", badge: "Live",
+    desc: "What each agent runs on — the S/4HANA modules, the exact tables, and the Z-objects Compass reads to keep its board live. The Inventory Agent guide is up first.",
+    beat: () => "5 agents · 25+ tables · read-only" },
   { route: "dataset", icon: "▤", name: "The dataset", cat: "Reference", badge: "Live",
     desc: "Full transparency into the synthetic SAP dataset behind the demo — 25+ real tables, deterministic and reproducible, every number traceable to a row.",
     beat: () => "MARA · MARC · EKKO · VBAP · 25+ tables" },
+  { route: "agents", icon: "✧", name: "Meet the agents", cat: "Reference", badge: "Live",
+    desc: "The plain-language guide to the Compass team — what each agent watches, what it unlocks, and the operating rule: agents detect and draft, you approve.",
+    beat: () => "5 agents · what each one unlocks" },
 ];
 
 function hubCard(a) {
@@ -328,6 +342,7 @@ function renderHub() {
   if (!agents) return;
   agents.innerHTML = HUB_AGENTS.map(hubCard).join("");
   $("#hub-workspace").innerHTML = HUB_WORKSPACE.map(hubCard).join("");
+  $("#hub-data").innerHTML = HUB_DATA.map(hubCard).join("");
   $$("[data-hub-route]").forEach((card) => {
     const open = () => {
       const route = card.dataset.hubRoute;
@@ -341,12 +356,6 @@ function renderHub() {
 
 function renderChrome() {
   const k = app.data.kpis || {};
-  const openWork = app.workflow.filter((item) => item.status !== "resolved").length;
-  $("#nav-risk-count").textContent = k.p1_risks ?? 0;
-  $("#nav-move-count").textContent = (app.data.supply?.recs || []).filter((r) => r.status === "open" && ["transfer", "reduce"].includes(r.rtype)).length;
-  $("#nav-work-count").textContent = openWork;
-  $("#nav-commit-count").textContent = app.data.commitments?.attention ?? 0;
-  $("#top-work-count").textContent = openWork;
   $("#as-of").textContent = fmtDate(k.data_as_of, true);
 }
 
@@ -354,10 +363,10 @@ function gotoRoute(route, material = "") {
   if (material) app.selectedMaterial = material;
   app.route = route;
   $$(".page").forEach((page) => page.classList.toggle("active", page.dataset.page === route));
-  $$(".nav-item").forEach((item) => item.classList.toggle("active", item.dataset.route === route));
   $("#page-crumb").textContent = routeMeta[route][0];
   $("#page-title").textContent = routeMeta[route][1];
-  document.body.classList.remove("nav-open");
+  const back = $("#hub-back");
+  if (back) back.hidden = route === "hub";
   window.scrollTo({ top: 0, behavior: "smooth" });
   if (route === "material") {
     if (material) {
@@ -398,14 +407,25 @@ function renderInventory() {
   const avgCover = withCover.reduce((sum, r) => sum + r.cover_days, 0) / Math.max(1, withCover.length);
   const impact = inv.line_impact || {};
   const stopDays = impact.days_to_line_stop;
+  const kpi = (icon, label, value, note, tone = "") =>
+    `<article class="metric-card impact-card ${tone}"><span class="metric-icon">${icon}</span><div><small>${escapeHtml(label)}</small><strong>${escapeHtml(value)}</strong><em>${escapeHtml(note)}</em></div></article>`;
   $("#network-metrics").innerHTML = [
-    metric("▥", "Units in network", nf.format(control.network_units ?? rows.reduce((s, r) => s + (r.stock || 0), 0)), `${fmtMoney(totalValue)} at standard price`),
-    metric("◷", "Network cover", `${avgCover.toFixed(1)} days`, `${inv.summary.healthy} of ${inv.total} materials healthy`),
-    `<article class="metric-card impact-card ${stopDays != null && stopDays <= 7 ? "danger" : ""}"><span class="metric-icon">◉</span><div><small>Days to first line stop</small><strong>${stopDays == null ? "No stop projected" : stopDays === 0 ? "Today" : `${stopDays} day${stopDays === 1 ? "" : "s"}`}</strong><em>${stopDays == null ? "Every build line is covered inside the 60-day horizon" : "First build line starves without a fix"}</em></div></article>`,
-    `<article class="metric-card impact-card ${impact.lines_affected ? "danger" : ""}"><span class="metric-icon">☰</span><div><small>Build lines affected</small><strong>${nf.format(impact.lines_affected || 0)}</strong><em>Production and sales lines starving on short materials</em></div></article>`,
-    `<article class="metric-card impact-card ${impact.revenue_blocked ? "danger" : ""}"><span class="metric-icon">₹</span><div><small>Revenue blocked</small><strong>${fmtMoney(impact.revenue_blocked || 0)}</strong><em>Across ${impact.sales_lines || 0} committed sales lines (deduplicated)</em></div></article>`,
+    kpi("◉", "Days to first line stop",
+      stopDays == null ? "None projected" : stopDays === 0 ? "Today" : `${stopDays} day${stopDays === 1 ? "" : "s"}`,
+      stopDays == null ? "All build lines covered across the 60-day horizon" : "First build line starves without a fix",
+      stopDays != null && stopDays <= 7 ? "danger" : ""),
+    kpi("₹", "Revenue at risk", fmtMoney(impact.revenue_blocked || 0),
+      `${nf.format(impact.lines_affected || 0)} build lines · ${impact.sales_lines || 0} committed sales lines exposed`,
+      impact.revenue_blocked ? "danger" : ""),
+    kpi("▥", "Inventory on hand", fmtMoney(totalValue),
+      `${nf.format(control.network_units ?? rows.reduce((s, r) => s + (r.stock || 0), 0))} units network-wide at standard price`),
+    kpi("◷", "Days of cover", `${avgCover.toFixed(1)} days`,
+      `${inv.summary.healthy} of ${inv.total} materials at a healthy position`),
+    kpi("⇄", "Capital in overstock", fmtMoney(control.excess_value ?? k.avoidable_commitment),
+      `${nf.format(control.excess_materials ?? 0)} positions above plan target — releasable without breaching service levels`),
+    kpi("↩", "Recallable PO spend", fmtMoney(control.pos_cancel_value ?? 0),
+      `${nf.format(control.pos_to_cancel ?? 0)} open purchase orders no demand actually needs`),
   ].join("");
-  $("#impact-metrics").innerHTML = "";
 
   const supplierSelect = $("#flt-supplier");
   if (supplierSelect) {
@@ -415,15 +435,7 @@ function renderInventory() {
     supplierSelect.value = app.filterSupplier;
   }
 
-  $("#risk-summary").innerHTML = [
-    ["Recoverable shortage units", nf.format(control.shortage_units ?? 0), `${control.shortage_orders || 0} committed build lines still savable`, "danger"],
-    ["Revenue the agent can protect", fmtMoney(control.shortage_value ?? k.revenue_at_risk), `${k.p1_risks || 0} P1 production risks in play`, "danger"],
-    ["Overstock positions", nf.format(control.excess_materials ?? 0), "Materials sitting above their plan target", ""],
-    ["Cash parked in overstock", fmtMoney(control.excess_value ?? k.avoidable_commitment), "Releasable without breaching any target", ""],
-    ["Cancellable purchase orders", nf.format(control.pos_to_cancel ?? 0), "Open POs no demand actually needs", ""],
-    ["Spend the agent can recall", fmtMoney(control.pos_cancel_value ?? 0), "Committed money that can come back", ""],
-  ].map(([label, value, note, tone]) => `<div class="risk-stat ${tone}"><small>${escapeHtml(label)} <b class="info-dot" title="${escapeHtml(note)}">i</b></small><strong>${escapeHtml(value)}</strong><span>${escapeHtml(note)}</span></div>`).join("");
-  animateCounters("#network-metrics strong, #impact-metrics strong, #risk-summary strong");
+  animateCounters("#network-metrics strong");
   renderVerdictPanel();
   renderNetworkTable();
 }
@@ -551,18 +563,24 @@ function supplierCell(rowOrName, leadTime = null) {
   return `<td><div class="supplier-cell ${risky ? "risky" : ""}"><strong>${escapeHtml(name)}</strong>${sub ? `<small>${risky ? "⚠ " : ""}${escapeHtml(sub)}</small>` : ""}</div></td>`;
 }
 
-function lineStopCell(row) {
-  // pegged line-stop first; else the physical run-out from the projection
-  // (the same signal the Run-out risk tab shows) so urgency never reads "—"
-  // on a row that is about to go dry
+function impactCell(row) {
+  // one column for what a miss costs: the stop/run-out day (pegged line-stop
+  // first, else the physical run-out from the projection), the revenue behind
+  // it, and the build lines it starves - instead of three mostly-empty columns
   const pegged = row.line_stop_days;
   const days = pegged ?? row.risk_shortfall_days;
-  if (days == null) return `<td class="num"><small>—</small></td>`;
-  const tone = days <= 3 ? "status-critical" : days <= 7 ? "status-below_safety" : "status-supply_late";
+  if (days == null && !(row.revenue_blocked > 0) && !row.lines_affected) {
+    return `<td class="impact-col"><small>—</small></td>`;
+  }
+  const tone = days == null ? "" : days <= 3 ? "status-critical" : days <= 7 ? "status-below_safety" : "status-supply_late";
   const title = pegged != null
     ? `First build line stops ${fmtDate(row.line_stop_date)}`
     : "Stock physically runs out — from the 60-day projection";
-  return `<td class="num"><span class="status-pill ${tone}" title="${escapeHtml(title)}">${days === 0 ? "Today" : `${days}d`}${pegged == null ? `<i class="runout-mark" title="projected run-out">◦</i>` : ""}</span></td>`;
+  return `<td class="impact-col"><div class="impact-cell">
+    ${days != null ? `<span class="status-pill ${tone}" title="${escapeHtml(title)}">${days === 0 ? "Today" : `${days}d`}${pegged == null ? `<i class="runout-mark" title="projected run-out">◦</i>` : ""}</span>` : ""}
+    ${row.revenue_blocked > 0 ? `<b class="text-danger">${fmtMoney(row.revenue_blocked)}</b>` : ""}
+    ${row.lines_affected ? `<small>${nf.format(row.lines_affected)} line${row.lines_affected === 1 ? "" : "s"} starve</small>` : ""}
+  </div></td>`;
 }
 
 function linesAffectedCell(row) {
@@ -665,7 +683,7 @@ function deadDispositionCell(x) {
 
 const NETWORK_TABS = {
   all: {
-    head: () => `<tr><th class="ai-col">Why</th><th>Site</th><th>Material</th><th>Supplier</th><th>Status</th><th>Cover</th><th class="num">Line stop in</th><th class="num">Lines affected</th><th class="num">Revenue blocked</th><th>60-day health</th><th>Hand off to</th></tr>`,
+    head: () => `<tr><th class="ai-col">Why</th><th>Site</th><th>Material</th><th>Supplier</th><th>Status</th><th>Cover</th><th>Impact</th><th>60-day health</th><th>Hand off to</th></tr>`,
     rows() {
       const query = $("#network-search")?.value.trim().toLowerCase() || "";
       const plantRows = networkRows().map((row) => `<tr>
@@ -675,9 +693,7 @@ const NETWORK_TABS = {
         ${supplierCell(row)}
         <td><span class="status-pill status-${row.status}">${statusLabel[row.status] || row.status}</span></td>
         <td><strong>${row.cover_days == null ? "—" : `${row.cover_days} days`}</strong></td>
-        ${lineStopCell(row)}
-        ${linesAffectedCell(row)}
-        ${revenueBlockedCell(row)}
+        ${impactCell(row)}
         <td><div class="health-strip" title="Projected inventory health">${(row.buckets || []).map((b) => `<i class="health-block ${b.state}" title="${escapeHtml(b.label || "")}: min ${nf.format(b.min)}"></i>`).join("")}</div></td>
         ${agentCell(row)}
       </tr>`);
@@ -690,9 +706,7 @@ const NETWORK_TABS = {
           ${supplierCell("Internal · Nashik depot")}
           <td><span class="status-pill status-excess">Donor stock</span></td>
           <td><strong>—</strong></td>
-          <td class="num"><small>—</small></td>
-          <td class="num"><small>—</small></td>
-          <td class="num"><small>—</small></td>
+          <td class="impact-col"><small>—</small></td>
           <td><small>${nf.format(r.qty)} ${escapeHtml(r.meins)} · ${fmtMoney(r.value)} held for transfer</small></td>
           <td><button class="agent-link" data-agent-route="rebalance" data-material="${escapeHtml(r.matnr)}">Rebalance stock →</button></td>
         </tr>`);
@@ -911,21 +925,22 @@ async function renderPlanTab() {
       app.workPlan = await aiReveal(host, PLAN_STAGES, request("/api/inventory/plan"));
     } catch (error) {
       host.innerHTML = `<div class="empty-state">${escapeHtml(error.message)}</div>`;
-      markBoot("plan");
       return;
     }
-    markBoot("plan");
     if (app.networkTab !== "plan") return;
   }
   const p = app.workPlan;
+  const byDay = new Map(p.days.map((d, i) => [d.day, { ...d, _idx: i }]));
+  const rows = [];
+  for (let dayNum = 1; dayNum <= 7; dayNum++) rows.push(planDayHtml(byDay.get(dayNum), dayNum));
+  const first = p.days[0];
   host.innerHTML = `
-    <div class="plan-days">${p.days.map((d, i) => planDayHtml(d, i)).join("")}</div>
-    <p class="ailab-foot">✦ ${p.total_tasks} tasks pooled from every tab and scheduled worst-first, soonest-first — owners from the governance model, every value from the live plan. Nothing executes on its own.${p.leftover ? ` ${p.leftover} lower-priority item${p.leftover === 1 ? "" : "s"} stay on the radar for next week.` : ""}</p>`;
-  bindPlanRoutes(host);
-  $$(".plan-task", host).forEach((el) => el.addEventListener("click", (event) => {
-    if (event.target.closest("[data-plan-route]")) return;
-    togglePlanDetail(el);
-  }));
+    <div class="plan-week-nav">
+      <small>Week of ${fmtDate(first?.date)} — today is open; click any day to unfold it</small>
+    </div>
+    <div class="plan-days">${rows.join("")}</div>
+    <p class="ailab-foot">✦ ${p.total_tasks} tasks pooled from every tab and scheduled worst-first, soonest-first — click any card for its briefing. Nothing executes on its own.${p.leftover ? ` ${p.leftover} lower-priority item${p.leftover === 1 ? "" : "s"} stay on the radar for next week.` : ""}</p>`;
+  $$(".plan-card", host).forEach((card) => card.addEventListener("click", () => openPlanTaskDialog(card.dataset.planTask)));
 }
 
 function bindPlanRoutes(scope) {
@@ -946,37 +961,48 @@ const PLAN_CTA = {
   "ailab-safety": "Open Coverage tab",
 };
 
-function planDayHtml(d, dayIdx) {
-  return `<section class="plan-day">
-    <header><span class="plan-day-num">Day ${d.day}</span><div><strong>${fmtDate(d.date)}</strong><small class="plan-outcome-line">${escapeHtml(d.outcome)}</small></div>${d.value ? `<b>${fmtMoney(d.value)} in play</b>` : ""}</header>
-    ${d.tasks.map((t, i) => `<div class="plan-task" data-plan-task="${dayIdx}:${i}" title="Click for the task briefing — what, why, and the row behind it">
-      <i class="prio-pill ${t.prio_label}">${t.prio_label}</i>
-      <div class="plan-task-main"><strong>${escapeHtml(t.title)}</strong><small>${escapeHtml(t.detail)}</small></div>
-      <em class="plan-unlock">${t.value_label ? `→ ${escapeHtml(t.value_label)}` : ""}</em>
-      <button class="agent-link" data-plan-route="${escapeHtml(t.route)}" data-material="${escapeHtml(t.matnr || "")}">${escapeHtml(PLAN_CTA[t.route] || "Open")} →</button>
-    </div>`).join("")}
-  </section>`;
+function planDayHtml(d, dayNum) {
+  const label = `<span class="plan-col-day">Day ${dayNum}</span>`;
+  const openAttr = dayNum === 1 ? " open" : "";
+  if (!d) {
+    return `<details class="plan-day empty"${openAttr}>
+      <summary><div class="plan-day-head">${label}<strong>—</strong><small>Clear day — nothing scheduled</small></div><div class="plan-day-side"><i class="plan-chev">▾</i></div></summary>
+      <div class="plan-day-body"><p class="plan-clear">Clear day — nothing scheduled</p></div>
+    </details>`;
+  }
+  const dateObj = new Date(+d.date.slice(0, 4), +d.date.slice(4, 6) - 1, +d.date.slice(6, 8));
+  const weekday = dateObj.toLocaleDateString("en-IN", { weekday: "short" });
+  return `<details class="plan-day ${dayNum === 1 ? "today" : ""}"${openAttr}>
+    <summary>
+      <div class="plan-day-head">
+        ${label}
+        <strong>${weekday} · ${fmtDate(d.date, true)}</strong>
+        <small title="${escapeHtml(d.outcome)}">${escapeHtml(d.outcome.replace("Done well → ", "✦ Done well: "))}</small>
+      </div>
+      <div class="plan-day-side">${d.value ? `<b>${fmtMoney(d.value)}</b>` : ""}<span class="plan-day-count">${d.tasks.length} task${d.tasks.length === 1 ? "" : "s"}</span><i class="plan-chev">▾</i></div>
+    </summary>
+    <div class="plan-day-body">
+      ${d.tasks.map((t, i) => `<button class="plan-card prio-${t.prio_label}" data-plan-task="${d._idx}:${i}" title="${escapeHtml(t.title)} — click for the briefing">
+        <span class="pc-head"><i class="prio-pill ${t.prio_label}">${t.prio_label}</i>${t.value ? `<b>${fmtMoney(t.value)}</b>` : ""}</span>
+        <strong>${escapeHtml(t.title)}</strong>
+        <small class="pc-detail">${escapeHtml(t.detail)}</small>
+        ${t.value_label ? `<em>→ ${escapeHtml(t.value_label)}</em>` : ""}
+      </button>`).join("")}
+    </div>
+  </details>`;
 }
 
-// click a plan row → the task briefing: why it's on the plan, the evidence
-// behind the material, and the hand-off
-function togglePlanDetail(taskEl) {
-  const host = $("#network-plan");
-  const open = $(".plan-task-detail", host);
-  const wasFor = open?.dataset.for;
-  open?.remove();
-  $$(".plan-task.open", host).forEach((el) => el.classList.remove("open"));
-  const ref = taskEl.dataset.planTask;
-  if (wasFor === ref) return;
+// click a calendar card → the full task briefing in a dialog
+function openPlanTaskDialog(ref) {
   const [dayIdx, taskIdx] = ref.split(":").map(Number);
-  const t = app.workPlan?.days?.[dayIdx]?.tasks?.[taskIdx];
+  const d = app.workPlan?.days?.[dayIdx];
+  const t = d?.tasks?.[taskIdx];
   if (!t) return;
-  taskEl.classList.add("open");
   const row = t.matnr ? (app.data?.inventory?.rows || []).find((r) => r.matnr === t.matnr) : null;
-  const el = document.createElement("div");
-  el.className = "plan-task-detail";
-  el.dataset.for = ref;
-  el.innerHTML = `
+  $("#dialog-content").innerHTML = `<div class="dialog-body plan-brief">
+    <span class="ai-badge">✦ Task briefing · Day ${d.day} · ${fmtDate(d.date)}</span>
+    <h2>${escapeHtml(t.title)}</h2>
+    <p class="pb-detail">${escapeHtml(t.detail)}</p>
     <div class="ptd-block"><span class="ai-badge">✦ Why this task</span><p class="ptd-why"></p></div>
     ${row ? `<div class="ptd-block"><span class="ai-badge">✦ The row behind it</span><div class="ptd-body"><p>${escapeHtml(row.ai_read || "")}</p><div class="ai-why">${(row.ai_why || []).map((f) => `<span><small>${escapeHtml(f.label)}</small><b>${escapeHtml(f.value)}</b></span>`).join("")}</div></div></div>` : ""}
     <div class="ptd-meta">
@@ -984,11 +1010,14 @@ function togglePlanDetail(taskEl) {
       <span>Act by <b>${fmtDate(t.due)}</b></span>
       <span>Owner <b>${escapeHtml(t.owner)}</b></span>
       ${t.value_label ? `<span class="ptd-unlock">If done <b>${escapeHtml(t.value_label)}</b></span>` : ""}
-      <button class="primary-button" data-plan-route="${escapeHtml(t.route)}" data-material="${escapeHtml(t.matnr || "")}">Open the hand-off →</button>
-    </div>`;
-  taskEl.after(el);
-  bindPlanRoutes(el);
-  typeInto($(".ptd-why", el), t.why || t.detail, 5);
+      <button class="primary-button" data-plan-route="${escapeHtml(t.route)}" data-material="${escapeHtml(t.matnr || "")}">${escapeHtml(PLAN_CTA[t.route] || "Open the hand-off")} →</button>
+    </div>
+  </div>`;
+  const dialog = $("#action-dialog");
+  dialog.showModal();
+  $$("[data-plan-route]", dialog).forEach((button) => button.addEventListener("click", () => dialog.close()));
+  bindPlanRoutes($("#dialog-content"));
+  typeInto($(".ptd-why", dialog), t.why || t.detail, 5);
 }
 
 // ---------------------------------------------------------------- whole-board AI verdict
@@ -1019,7 +1048,6 @@ async function runVerdict() {
     host.innerHTML = `<div class="empty-state">${escapeHtml(error.message)}</div>`;
   } finally {
     app._verdictRunning = false;
-    markBoot("verdict");
   }
 }
 
@@ -1449,6 +1477,7 @@ async function loadMaterial(matnr, quiet = false) {
   app.selectedMaterial = matnr;
   const select = $("#material-select");
   if (select) select.value = matnr;
+  if (!quiet) showMaterialSkeleton();
   try {
     app.materialDetail = await request(`/api/md04/${encodeURIComponent(matnr)}?werks=1000`);
     renderMaterial();
@@ -2409,6 +2438,7 @@ function sdRaisedBy(c) {
 }
 
 async function loadSupplierDesk(scan = false) {
+  if (!app.supplier) showSupplierSkeleton();
   try {
     app.supplier = scan
       ? await request("/api/supplier-desk/scan", { method: "POST" })
@@ -2464,8 +2494,7 @@ function sdSelectedCase() {
 
 function renderSupplierDesk() {
   const st = app.supplier;
-  if (!st || app.route !== "supplier") { if (st) $("#nav-case-count").textContent = st.kpis.open_cases || "—"; return; }
-  $("#nav-case-count").textContent = st.kpis.open_cases || "—";
+  if (!st || app.route !== "supplier") return;
   $("#sd-open-count").textContent = st.kpis.open_cases;
   $("#sd-open-note").textContent = `${st.kpis.p1} P1 · ${st.kpis.review_fields} field${st.kpis.review_fields === 1 ? "" : "s"} need your review`;
   $("#sd-outbox-count").textContent = st.outbox.length;
@@ -3372,8 +3401,7 @@ function closeReview() {
   if (reviewSource) { reviewSource.close(); reviewSource = null; }
   $("#review-overlay").hidden = true;
   const button = $("#daily-review");
-  button.disabled = false;
-  button.innerHTML = "Run AI review <span>↗</span>";
+  if (button) { button.disabled = false; button.innerHTML = "Run AI review <span>↗</span>"; }
   // closed mid-scan: the server finishes the cycle anyway — refresh shortly
   if (wasLive) setTimeout(() => boot({ quiet: true }), 1500);
 }
@@ -3381,8 +3409,7 @@ function closeReview() {
 function runDailyReview() {
   if (reviewSource) return;
   const button = $("#daily-review");
-  button.disabled = true;
-  button.innerHTML = "✦ Reviewing…";
+  if (button) { button.disabled = true; button.innerHTML = "✦ Reviewing…"; }
   $("#review-feed").innerHTML = "";
   $("#review-cards").innerHTML = "";
   $("#review-card-count").textContent = "0";
@@ -3606,6 +3633,7 @@ const CM_HEAD = `<tr><th>Promise</th><th>Material</th><th>Counterparty</th><th c
 
 async function loadCommitment(force = false) {
   if (app.commitment && !force) { renderCommitment(); return; }
+  if (!app.commitment) showCommitmentSkeleton();
   try {
     app.commitment = await request("/api/commitments/state");
     renderCommitment();
@@ -4031,7 +4059,7 @@ function resolveCompassEntity(el) {
   if (holder?.dataset.material) {
     return { el: holder.closest("tr") || holder, kind: "material", matnr: holder.dataset.material };
   }
-  const tile = el.closest(".metric-card, .ai-stat, .risk-stat, .wi-tile, .verdict-sub, .verdict-score, .plan-score-tile, .hero-stat, .verdict-action");
+  const tile = el.closest(".metric-card, .ai-stat, .wi-tile, .verdict-sub, .verdict-score, .plan-score-tile, .hero-stat, .verdict-action");
   if (tile) {
     const label = tile.querySelector("small")?.textContent?.trim() || "";
     const value = tile.querySelector("strong, b")?.textContent?.trim() || "";
@@ -4145,7 +4173,7 @@ function confirmSelection() {
 
 document.addEventListener("click", (event) => {
   if (!app.selectMode) return;
-  if (event.target.closest(".select-bar, #select-fab, .copilot-drawer, .sidebar, .topbar")) return;
+  if (event.target.closest(".select-bar, #select-fab, .copilot-drawer, .topbar")) return;
   event.preventDefault();
   event.stopPropagation();
   const entity = resolveCompassEntity(event.target);
@@ -4223,26 +4251,6 @@ function on(selector, event, handler) {
 
 function bindEvents() {
   $$('[data-route]').forEach((button) => button.addEventListener("click", () => gotoRoute(button.dataset.route)));
-  on("#mobile-menu", "click", () => {
-    // on desktop this button only appears while the panel is closed — reopen it;
-    // on mobile it keeps driving the slide-in drawer
-    if (document.body.classList.contains("sidebar-collapsed") && window.innerWidth > 900) {
-      document.body.classList.remove("sidebar-collapsed");
-      try { localStorage.setItem("compass-sidebar", "open"); } catch {}
-    } else {
-      document.body.classList.toggle("nav-open");
-    }
-  });
-  on("#sidebar-collapse", "click", () => {
-    document.body.classList.add("sidebar-collapsed");
-    try { localStorage.setItem("compass-sidebar", "closed"); } catch {}
-  });
-  try {
-    if (localStorage.getItem("compass-sidebar") === "closed" && window.innerWidth > 900) {
-      document.body.classList.add("sidebar-collapsed");
-    }
-  } catch {}
-  on("#daily-review", "click", runDailyReview);
   on("#review-close", "click", closeReview);
   on("#review-done", "click", closeReview);
   on("#select-fab", "click", () => (app.selectMode ? exitSelectMode(true) : enterSelectMode()));
@@ -4328,6 +4336,14 @@ function bindEvents() {
   $$('[data-work-filter]').forEach((button) => button.addEventListener("click", () => { app.workFilter = button.dataset.workFilter; $$('[data-work-filter]').forEach((x) => x.classList.toggle("active", x === button)); renderWorkflow(); }));
   on("#work-search", "input", renderWorkflow);
   on("#refresh-work", "click", () => boot({ quiet: true }));
+  // data hub — agent picker; only the Inventory guide is live for now
+  $$("[data-dh-agent]").forEach((tile) => tile.addEventListener("click", () => {
+    if (tile.dataset.dhAgent !== "inventory") {
+      toast("This agent's data guide is coming next — the Inventory Management guide is live below.", "Data Hub");
+      return;
+    }
+    $$("[data-dh-agent]").forEach((x) => x.classList.toggle("active", x === tile));
+  }));
   on("#copilot-fab", "click", () => toggleCopilot(true));
   on("#ag-ws-copilot", "click", () => toggleCopilot(true));
   $$('[data-cm-tab]').forEach((button) => button.addEventListener("click", () => {
